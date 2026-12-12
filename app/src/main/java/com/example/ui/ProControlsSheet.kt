@@ -62,6 +62,7 @@ fun ProControlsDrawer(
     onToggleLevel: () -> Unit,
     onToggleWatermark: () -> Unit,
     onToggleMic: () -> Unit,
+    onToggleShutterSound: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -141,6 +142,7 @@ fun ProControlsDrawer(
                     onToggleLevel = onToggleLevel,
                     onToggleWatermark = onToggleWatermark,
                     onToggleMic = onToggleMic,
+                    onToggleShutterSound = onToggleShutterSound,
                     onToggleStabilization = {
                         onUpdateTuning { it.copy(stabilizationEnabled = !it.stabilizationEnabled) }
                     }
@@ -274,6 +276,7 @@ private fun ToolsSection(
     onToggleLevel: () -> Unit,
     onToggleWatermark: () -> Unit,
     onToggleMic: () -> Unit,
+    onToggleShutterSound: () -> Unit,
     onToggleStabilization: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -291,6 +294,7 @@ private fun ToolsSection(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            ToolToggleChip("SOUND", uiState.shutterSoundEnabled, onToggleShutterSound, "tool_sound")
             ToolToggleChip("PEAKING", uiState.focusPeakingEnabled, onToggleFocusPeaking, "tool_peaking")
             ToolToggleChip("ZEBRA", uiState.zebraEnabled, onToggleZebra, "tool_zebra")
             ToolToggleChip("SPLIT", uiState.splitCompareEnabled, onToggleSplitCompare, "tool_split")

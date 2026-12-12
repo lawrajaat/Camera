@@ -158,13 +158,49 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("tool_level").performClick()
         composeRule.onNodeWithTag("tool_watermark").performClick()
 
+        composeRule.onNodeWithTag("tool_sound").performClick()
         composeRule.onNodeWithTag("btn_pro_toggle").performClick()
         composeRule.onNodeWithTag("btn_shutter").performClick()
         composeRule.waitUntil(timeoutMillis = 10000L) {
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
-            vm.uiState.value.showExportModal
+            vm.uiState.value.lastCapture != null && !vm.uiState.value.isNightStacking
         }
+        // Real camera feel: viewfinder stays ready (no blocking modal on snap),
+        // and tapping bottom-left thumbnail opens the gallery viewer.
+        assertFalse(vm.uiState.value.showExportModal)
+        composeRule.onNodeWithTag("btn_last_preview").performClick()
         composeRule.onNodeWithTag("export_modal").assertIsDisplayed()
         composeRule.onNodeWithTag("btn_close_modal").performClick()
+    }
+
+    @Test
+    fun `high resolution 960p and 100x progressive zoom process cleanly`() {
+        val engine = LightVisionEngine()
+        val hiRes = Bitmap.createBitmap(1080, 1440, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(65, 95, 130))
+        }
+        val crisp1x = engine.processFrame(
+            source = hiRes,
+            zoom = 1f,
+            mirrorHorizontal = false,
+            mode = CameraMode.PHOTO,
+            lvEnabled = true,
+            glowEnabled = true,
+            maxLongSide = 960
+        )
+        assertEquals(960, crisp1x.height)
+        assertEquals(720, crisp1x.width)
+
+        val zoom100x = engine.processFrame(
+            source = hiRes,
+            zoom = 100f,
+            mirrorHorizontal = false,
+            mode = CameraMode.PHOTO,
+            lvEnabled = true,
+            glowEnabled = true,
+            maxLongSide = 960
+        )
+        assertEquals(960, zoom100x.height)
+        assertEquals(720, zoom100x.width)
     }
 }

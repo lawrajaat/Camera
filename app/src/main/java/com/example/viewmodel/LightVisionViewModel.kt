@@ -3,6 +3,7 @@ package com.example.viewmodel
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaActionSound
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LifecycleOwner
@@ -52,6 +53,16 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
     private val _lastThumbBitmap = MutableStateFlow<Bitmap?>(null)
     val lastThumbBitmap: StateFlow<Bitmap?> = _lastThumbBitmap.asStateFlow()
 
+    private val actionSound: MediaActionSound? by lazy {
+        runCatching {
+            MediaActionSound().apply {
+                load(MediaActionSound.SHUTTER_CLICK)
+                load(MediaActionSound.START_VIDEO_RECORDING)
+                load(MediaActionSound.STOP_VIDEO_RECORDING)
+            }
+        }.getOrNull()
+    }
+
     private var frameLoopJob: Job? = null
     private var recTimerJob: Job? = null
     private var countdownJob: Job? = null
@@ -75,6 +86,12 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
     init {
         refreshGallery()
         startRenderLoop()
+    }
+
+    private fun playSound(soundType: Int) {
+        if (_uiState.value.shutterSoundEnabled) {
+            runCatching { actionSound?.play(soundType) }
+        }
     }
 
     private fun refreshGallery() {
@@ -129,13 +146,21 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
             onStreamingChanged = { streaming ->
                 isCameraStreaming = streaming
                 if (streaming) {
-                    appliedHardwareZoom = cameraController.applyHardwareZoom(_uiState.value.zoom)
-                    _uiState.update { it.copy(usingFallback = false) }
+                    val currentZoom = _uiState.value.zoom
+                    val hwZoom = cameraController.applyHardwareZoom(currentZoom)
+                    appliedHardwareZoom = hwZoom
+                    val remZoom = max(1f, currentZoom / max(1f, hwZoom))
+                    _uiState.update {
+                        it.copy(
+                            usingFallback = false,
+                            remainingDigitalZoom = remZoom
+                        )
+                    }
                 }
             },
             onCameraUnavailable = {
                 isCameraStreaming = false
-                _uiState.update { it.copy(usingFallback = true) }
+                _uiState.update { it.copy(usingFallback = true, remainingDigitalZoom = it.zoom) }
             }
         )
     }
@@ -146,18 +171,72 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
             while (isActive) {
                 val state = _uiState.value
                 val useSim = forceFallbackPreview || !state.hasCameraPermission || !isCameraStreaming
+                val remainingDigitalZoom = if (!useSim) {
+                    max(1f, state.zoom / max(1f, appliedHardwareZoom))
+                } else {
+                    state.zoom
+                }
+
+                // Run PreviewView directly on GPU at 60fps whenever per-pixel CPU overlays
+                // (Split, Peaking, Zebra, Video Recording) are not needed.
+                val gpuNativeViewfinder = !useSim &&
+                    !state.splitCompareEnabled &&
+                    !state.focusPeakingEnabled &&
+                    !state.zebraEnabled &&
+                    !state.isRecording
+
+                if (gpuNativeViewfinder) {
+                    if (state.histogramEnabled) {
+                        val tinyGrab = cameraController.grabPreviewBitmap(maxLongSide = 140, fullNativeResolution = false)
+                        val hist = if (tinyGrab != null) {
+                            withContext(Dispatchers.Default) { engine.computeHistogram(tinyGrab) }
+                        } else {
+                            state.lumaHistogram
+                        }
+                        _uiState.update {
+                            it.copy(
+                                usingFallback = false,
+                                liveFps = 60,
+                                lumaHistogram = hist,
+                                remainingDigitalZoom = remainingDigitalZoom
+                            )
+                        }
+                        delay(180L)
+                    } else {
+                        if (state.usingFallback || state.liveFps != 60 || state.remainingDigitalZoom != remainingDigitalZoom) {
+                            _uiState.update {
+                                it.copy(
+                                    usingFallback = false,
+                                    liveFps = 60,
+                                    remainingDigitalZoom = remainingDigitalZoom
+                                )
+                            }
+                        }
+                        delay(90L)
+                    }
+                    continue
+                }
+
                 val previewGrab = if (!useSim) {
-                    cameraController.grabPreviewBitmap(maxLongSide = 540)
+                    cameraController.grabPreviewBitmap(
+                        maxLongSide = 960,
+                        fullNativeResolution = remainingDigitalZoom > 1.15f
+                    )
                 } else {
                     null
                 }
 
+                if (!useSim && previewGrab == null) {
+                    delay(33L)
+                    continue
+                }
+
                 zebraTick = (zebraTick + 1) % 100
                 val isFallbackFrame = previewGrab == null
+                val targetLongSide = if (state.isRecording) 720 else 960
 
                 val processed = withContext(Dispatchers.Default) {
                     if (previewGrab != null) {
-                        val remainingDigitalZoom = max(1f, state.zoom / max(1f, appliedHardwareZoom))
                         engine.processFrame(
                             source = previewGrab,
                             zoom = remainingDigitalZoom,
@@ -165,7 +244,7 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
                             mode = state.mode,
                             lvEnabled = state.lvEnabled,
                             glowEnabled = state.glowEnabled,
-                            maxLongSide = 540,
+                            maxLongSide = targetLongSide,
                             preset = state.filmPreset,
                             proTuning = state.proTuning,
                             applySoftwareExposure = false,
@@ -184,7 +263,7 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
                             mode = state.mode,
                             lvEnabled = state.lvEnabled,
                             glowEnabled = state.glowEnabled,
-                            maxLongSide = 540,
+                            maxLongSide = targetLongSide,
                             preset = state.filmPreset,
                             proTuning = state.proTuning,
                             applySoftwareExposure = true,
@@ -213,11 +292,17 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
                         it.copy(
                             liveFps = fps,
                             lumaHistogram = hist,
-                            usingFallback = isFallbackFrame
+                            usingFallback = isFallbackFrame,
+                            remainingDigitalZoom = remainingDigitalZoom
                         )
                     }
                 } else if (state.usingFallback != isFallbackFrame) {
-                    _uiState.update { it.copy(usingFallback = isFallbackFrame) }
+                    _uiState.update {
+                        it.copy(
+                            usingFallback = isFallbackFrame,
+                            remainingDigitalZoom = remainingDigitalZoom
+                        )
+                    }
                 }
 
                 _liveFrame.value = processed
@@ -263,10 +348,13 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
 
     fun setZoom(zoom: Float) {
         val clamped = zoom.coerceIn(1f, 100f)
-        _uiState.update { it.copy(zoom = clamped) }
-        if (!_uiState.value.usingFallback) {
-            appliedHardwareZoom = cameraController.applyHardwareZoom(clamped)
+        val hwZoom = if (!_uiState.value.usingFallback) {
+            cameraController.applyHardwareZoom(clamped).also { appliedHardwareZoom = it }
+        } else {
+            1f
         }
+        val remZoom = max(1f, clamped / max(1f, hwZoom))
+        _uiState.update { it.copy(zoom = clamped, remainingDigitalZoom = remZoom) }
     }
 
     fun setMode(mode: CameraMode) {
@@ -275,6 +363,20 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
         }
         cancelCountdown()
         _uiState.update { it.copy(mode = mode) }
+    }
+
+    fun stepMode(delta: Int) {
+        if (_uiState.value.isRecording) return
+        val modes = CameraMode.entries
+        val idx = modes.indexOf(_uiState.value.mode)
+        val nextIdx = (idx + delta).coerceIn(0, modes.lastIndex)
+        if (nextIdx != idx) {
+            setMode(modes[nextIdx])
+        }
+    }
+
+    fun toggleShutterSound() {
+        _uiState.update { it.copy(shutterSoundEnabled = !it.shutterSoundEnabled) }
     }
 
     fun toggleLv() {
@@ -456,29 +558,58 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
     fun snapPhoto() {
         val currentFrame = _liveFrame.value
         val state = _uiState.value
+        _uiState.update { it.copy(shutterFlashTick = System.currentTimeMillis()) }
+        playSound(MediaActionSound.SHUTTER_CLICK)
+
         viewModelScope.launch {
             val isNight = state.mode == CameraMode.NIGHT
             if (isNight) {
                 _uiState.update { it.copy(isNightStacking = true) }
             }
 
+            val remainingDigitalZoom = if (!state.usingFallback && isCameraStreaming) {
+                max(1f, state.zoom / max(1f, appliedHardwareZoom))
+            } else {
+                state.zoom
+            }
+
+            var framesAlreadyCropped = false
             val rawFrames = mutableListOf<Bitmap>()
-            val burstCount = if (isNight) 4 else 1
-            repeat(burstCount) { idx ->
-                val grab = if (!state.usingFallback && isCameraStreaming) {
-                    cameraController.grabPreviewBitmap(maxLongSide = 720)
+
+            if (!state.usingFallback && isCameraStreaming) {
+                val fullResCount = if (isNight) 3 else 1
+                withContext(Dispatchers.IO) {
+                    repeat(fullResCount) { idx ->
+                        val shot = cameraController.captureFullResBitmap(
+                            remainingDigitalZoom = remainingDigitalZoom,
+                            mirrorFront = state.facing == CameraFacing.FRONT,
+                            maxOutputLongSide = 2048
+                        )
+                        if (shot != null) {
+                            rawFrames.add(shot)
+                        }
+                        if (idx < fullResCount - 1) delay(35L)
+                    }
+                }
+                if (rawFrames.isNotEmpty()) {
+                    framesAlreadyCropped = true
                 } else {
-                    null
+                    val burstCount = if (isNight) 4 else 1
+                    repeat(burstCount) { idx ->
+                        val grab = cameraController.grabPreviewBitmap(
+                            maxLongSide = 1440,
+                            fullNativeResolution = true
+                        )
+                        if (grab != null) {
+                            rawFrames.add(grab)
+                        }
+                        if (idx < burstCount - 1) delay(40L)
+                    }
                 }
-                if (grab != null) {
-                    rawFrames.add(grab)
-                }
-                if (idx < burstCount - 1) delay(45L)
             }
 
             val captureBitmap = withContext(Dispatchers.Default) {
                 val captureEngine = LightVisionEngine()
-                val remainingDigitalZoom = max(1f, state.zoom / max(1f, appliedHardwareZoom))
 
                 val baseProcessed = if (rawFrames.isNotEmpty()) {
                     val stacked = if (rawFrames.size > 1) {
@@ -486,18 +617,31 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
                     } else {
                         rawFrames.first()
                     }
-                    captureEngine.processFrame(
-                        source = stacked,
-                        zoom = remainingDigitalZoom,
-                        mirrorHorizontal = false,
-                        mode = state.mode,
-                        lvEnabled = state.lvEnabled,
-                        glowEnabled = state.glowEnabled,
-                        maxLongSide = 720,
-                        preset = state.filmPreset,
-                        proTuning = state.proTuning,
-                        applySoftwareExposure = false
-                    )
+                    if (framesAlreadyCropped) {
+                        captureEngine.applyLightVision(
+                            srcBitmap = stacked,
+                            mode = state.mode,
+                            lvEnabled = state.lvEnabled,
+                            glowEnabled = state.glowEnabled,
+                            preset = state.filmPreset,
+                            proTuning = state.proTuning,
+                            applySoftwareExposure = false,
+                            digitalZoomFactor = remainingDigitalZoom
+                        )
+                    } else {
+                        captureEngine.processFrame(
+                            source = stacked,
+                            zoom = remainingDigitalZoom,
+                            mirrorHorizontal = false,
+                            mode = state.mode,
+                            lvEnabled = state.lvEnabled,
+                            glowEnabled = state.glowEnabled,
+                            maxLongSide = 1440,
+                            preset = state.filmPreset,
+                            proTuning = state.proTuning,
+                            applySoftwareExposure = false
+                        )
+                    }
                 } else {
                     val stackedSim = if (isNight) {
                         val sims = List(4) { captureEngine.drawSim().copy(Bitmap.Config.ARGB_8888, false) }
@@ -513,7 +657,7 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
                             mode = state.mode,
                             lvEnabled = state.lvEnabled,
                             glowEnabled = state.glowEnabled,
-                            maxLongSide = 720,
+                            maxLongSide = 960,
                             preset = state.filmPreset,
                             proTuning = state.proTuning,
                             applySoftwareExposure = true
@@ -526,7 +670,7 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
                             mode = state.mode,
                             lvEnabled = state.lvEnabled,
                             glowEnabled = state.glowEnabled,
-                            maxLongSide = 720,
+                            maxLongSide = 960,
                             preset = state.filmPreset,
                             proTuning = state.proTuning,
                             applySoftwareExposure = true
@@ -550,25 +694,31 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
                 }
             }
 
-            val media = withContext(Dispatchers.IO) {
-                MediaExporter.saveBitmapToCache(
+            val savedMedia = withContext(Dispatchers.IO) {
+                val cached = MediaExporter.saveBitmapToCache(
                     context = getApplication(),
                     bitmap = captureBitmap,
                     modeLabel = state.mode.label,
                     zoomLabel = formatZoomLabel(state.zoom)
                 )
+                val galleryRes = MediaExporter.saveToGalleryWithUri(getApplication(), cached)
+                val uri = galleryRes.getOrNull()?.second
+                cached.copy(
+                    savedToGallery = galleryRes.isSuccess,
+                    savedUriString = uri?.toString()
+                )
             }
             val updatedList = withContext(Dispatchers.IO) {
-                MediaExporter.loadSavedCaptures(getApplication())
+                MediaExporter.loadSavedCaptures(getApplication()).map { item ->
+                    if (item.file.absolutePath == savedMedia.file.absolutePath) savedMedia else item
+                }
             }
             _lastThumbBitmap.value = captureBitmap
             _uiState.update {
                 it.copy(
                     isNightStacking = false,
-                    lastCapture = media,
+                    lastCapture = savedMedia,
                     galleryItems = updatedList,
-                    showExportModal = true,
-                    showGalleryGrid = false,
                     exportMessage = null
                 )
             }
@@ -576,8 +726,10 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     private fun startRecording() {
-        val frame = _liveFrame.value ?: return
         val state = _uiState.value
+        val frame = _liveFrame.value
+            ?: cameraController.grabPreviewBitmap(maxLongSide = 720, fullNativeResolution = false)
+            ?: Bitmap.createBitmap(540, 720, Bitmap.Config.ARGB_8888)
         val croppedFrame = engine.cropToAspectRatio(frame, state.aspectRatio)
         val outFile = MediaExporter.createCaptureFile(getApplication(), "mp4")
         val recorder = ProcessedVideoRecorder(
@@ -591,6 +743,7 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
             snapPhoto()
             return
         }
+        playSound(MediaActionSound.START_VIDEO_RECORDING)
         videoRecorder = recorder
         _lastThumbBitmap.value = croppedFrame
         _uiState.update {
@@ -617,12 +770,13 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
         videoRecorder = null
         val state = _uiState.value
         _uiState.update { it.copy(isRecording = false) }
+        playSound(MediaActionSound.STOP_VIDEO_RECORDING)
 
         if (recorder != null) {
             viewModelScope.launch(Dispatchers.IO) {
                 val recordedFile = recorder.stop()
                 if (recordedFile != null) {
-                    val media = CapturedMedia(
+                    val cached = CapturedMedia(
                         file = recordedFile,
                         type = MediaType.VIDEO,
                         extension = "mp4",
@@ -630,13 +784,18 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
                         modeLabel = state.mode.label,
                         zoomLabel = formatZoomLabel(state.zoom)
                     )
-                    val updatedList = MediaExporter.loadSavedCaptures(getApplication())
+                    val galleryRes = MediaExporter.saveToGalleryWithUri(getApplication(), cached)
+                    val media = cached.copy(
+                        savedToGallery = galleryRes.isSuccess,
+                        savedUriString = galleryRes.getOrNull()?.second?.toString()
+                    )
+                    val updatedList = MediaExporter.loadSavedCaptures(getApplication()).map { item ->
+                        if (item.file.absolutePath == media.file.absolutePath) media else item
+                    }
                     _uiState.update {
                         it.copy(
                             lastCapture = media,
                             galleryItems = updatedList,
-                            showExportModal = true,
-                            showGalleryGrid = false,
                             exportMessage = null
                         )
                     }
@@ -720,6 +879,11 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
         MediaExporter.shareMedia(getApplication(), media)
     }
 
+    fun openInSystemGallery() {
+        val media = _uiState.value.lastCapture ?: return
+        MediaExporter.openInSystemGallery(getApplication(), media)
+    }
+
     override fun onCleared() {
         super.onCleared()
         frameLoopJob?.cancel()
@@ -728,6 +892,7 @@ class LightVisionViewModel(application: Application) : AndroidViewModel(applicat
         focusClearJob?.cancel()
         horizonMonitor.stop()
         videoRecorder?.stop()
+        runCatching { actionSound?.release() }
         cameraController.shutdown()
     }
 

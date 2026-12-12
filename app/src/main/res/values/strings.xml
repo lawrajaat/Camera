@@ -10,10 +10,11 @@
     <string name="mode_street">STREET</string>
     <string name="mode_night">NIGHT</string>
     <string name="mode_video">VIDEO</string>
-    <string name="export_title">LightVision 100x Capture</string>
-    <string name="gallery_title">Studio Captures</string>
+    <string name="export_title">Photo Viewer</string>
+    <string name="gallery_title">Gallery</string>
     <string name="btn_retake">Close</string>
-    <string name="btn_export">Save to Gallery</string>
+    <string name="btn_export">Open Gallery</string>
+    <string name="btn_save_copy">Save Copy</string>
     <string name="btn_share">Share</string>
     <string name="btn_delete">Delete</string>
     <string name="btn_grant_camera">Enable Camera</string>

@@ -10,6 +10,8 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -19,10 +21,10 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Native Kotlin implementation of the LightVision 100x real-time imaging pipeline
- * extended with Pro Manual EV/Kelvin tuning, Cinema Film Presets, Focus Peaking,
- * Zebra Highlight Warning, Split-View Before/After, Multi-Frame Night Stack,
- * Luma Histogram extraction, Aspect Ratio cropping, and ProEXIF Watermark rendering.
+ * Native Kotlin implementation of the LightVision 100x real-time imaging pipeline.
+ * Optimized with multi-core row parallelization for crisp 960p-2048p rendering,
+ * progressive telephoto upscaling + anti-block smoothing for 10x-100x zoom,
+ * and halo-clamped edge-preserving sharpening.
  */
 class LightVisionEngine {
 
@@ -37,7 +39,7 @@ class LightVisionEngine {
     private var bloomFullBitmap: Bitmap? = null
     private var bloomSmallBitmap: Bitmap? = null
     private var bloomUpBitmap: Bitmap? = null
-    private val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
 
     private var srcPixels = IntArray(0)
     private var dstPixels = IntArray(0)
@@ -45,6 +47,7 @@ class LightVisionEngine {
     private var blurTempPixels = IntArray(0)
     private var blurOutPixels = IntArray(0)
     private var finPixels = IntArray(0)
+    private var smoothPixels = IntArray(0)
 
     private val lut = IntArray(256)
     private val hiTable = FloatArray(1025) { idx ->
@@ -104,7 +107,7 @@ class LightVisionEngine {
         mode: CameraMode,
         lvEnabled: Boolean,
         glowEnabled: Boolean,
-        maxLongSide: Int = 540,
+        maxLongSide: Int = 960,
         preset: FilmPreset = FilmPreset.NATURAL,
         proTuning: ProTuningConfig = ProTuningConfig(),
         applySoftwareExposure: Boolean = false,
@@ -132,7 +135,8 @@ class LightVisionEngine {
             zebraEnabled = zebraEnabled,
             splitCompareEnabled = splitCompareEnabled,
             splitRatio = splitRatio,
-            zebraPhase = zebraPhase
+            zebraPhase = zebraPhase,
+            digitalZoomFactor = zoom
         )
     }
 
@@ -140,7 +144,7 @@ class LightVisionEngine {
         src: Bitmap,
         zoom: Float,
         mirrorHorizontal: Boolean,
-        maxLongSide: Int = 540
+        maxLongSide: Int = 960
     ): Bitmap {
         val sw = src.width
         val sh = src.height
@@ -152,29 +156,61 @@ class LightVisionEngine {
             ch = max(16, (ch * r).roundToInt())
         }
 
-        val target = ensureBitmap(croppedBitmap, cw, ch).also { croppedBitmap = it }
-        val canvas = Canvas(target)
-
         val z = max(1f, zoom)
-        val cropW = max(8f, sw / z)
-        val cropH = max(8f, sh / z)
+        val cropW = max(12f, sw / z)
+        val cropH = max(12f, sh / z)
         val sx = ((sw - cropW) / 2f).roundToInt().coerceIn(0, sw - 1)
         val sy = ((sh - cropH) / 2f).roundToInt().coerceIn(0, sh - 1)
         val sxEnd = (sx + cropW.roundToInt()).coerceIn(sx + 1, sw)
         val syEnd = (sy + cropH.roundToInt()).coerceIn(sy + 1, sh)
 
-        canvas.save()
-        if (mirrorHorizontal) {
-            canvas.translate(cw.toFloat(), 0f)
-            canvas.scale(-1f, 1f)
+        val rawCropW = sxEnd - sx
+        val rawCropH = syEnd - sy
+
+        // If heavy digital zoom upscaling (> 2.5x scale ratio), use 2-stage progressive upscale
+        // so telephoto edges remain smooth instead of jagged blocks.
+        val target = ensureBitmap(croppedBitmap, cw, ch).also { croppedBitmap = it }
+        val canvas = Canvas(target)
+
+        if (cw > rawCropW * 2.5f && ch > rawCropH * 2.5f) {
+            val midW = ((rawCropW + cw) * 0.5f).roundToInt().coerceAtLeast(rawCropW + 1)
+            val midH = ((rawCropH + ch) * 0.5f).roundToInt().coerceAtLeast(rawCropH + 1)
+            val midBmp = Bitmap.createBitmap(midW, midH, Bitmap.Config.ARGB_8888)
+            val midCanvas = Canvas(midBmp)
+            midCanvas.save()
+            if (mirrorHorizontal) {
+                midCanvas.translate(midW.toFloat(), 0f)
+                midCanvas.scale(-1f, 1f)
+            }
+            midCanvas.drawBitmap(
+                src,
+                Rect(sx, sy, sxEnd, syEnd),
+                RectF(0f, 0f, midW.toFloat(), midH.toFloat()),
+                filterPaint
+            )
+            midCanvas.restore()
+
+            canvas.drawBitmap(
+                midBmp,
+                Rect(0, 0, midW, midH),
+                RectF(0f, 0f, cw.toFloat(), ch.toFloat()),
+                filterPaint
+            )
+            midBmp.recycle()
+        } else {
+            canvas.save()
+            if (mirrorHorizontal) {
+                canvas.translate(cw.toFloat(), 0f)
+                canvas.scale(-1f, 1f)
+            }
+            canvas.drawBitmap(
+                src,
+                Rect(sx, sy, sxEnd, syEnd),
+                RectF(0f, 0f, cw.toFloat(), ch.toFloat()),
+                filterPaint
+            )
+            canvas.restore()
         }
-        canvas.drawBitmap(
-            src,
-            Rect(sx, sy, sxEnd, syEnd),
-            RectF(0f, 0f, cw.toFloat(), ch.toFloat()),
-            filterPaint
-        )
-        canvas.restore()
         return target
     }
 
@@ -190,7 +226,8 @@ class LightVisionEngine {
         zebraEnabled: Boolean = false,
         splitCompareEnabled: Boolean = false,
         splitRatio: Float = 0.5f,
-        zebraPhase: Int = 0
+        zebraPhase: Int = 0,
+        digitalZoomFactor: Float = 1f
     ): Bitmap {
         val w = srcBitmap.width
         val h = srcBitmap.height
@@ -202,6 +239,7 @@ class LightVisionEngine {
             dstPixels = IntArray(total)
             bloomPixels = IntArray(total)
             finPixels = IntArray(total)
+            smoothPixels = IntArray(total)
         }
         srcBitmap.getPixels(srcPixels, 0, w, 0, 0, w, h)
 
@@ -221,29 +259,41 @@ class LightVisionEngine {
             return outBmp.copy(Bitmap.Config.ARGB_8888, false)
         }
 
+        // Gentle 3x3 chroma/block smoothing when heavily zoomed digitally (>2x) so zoom stays clean
+        val inputPixels = if (digitalZoomFactor > 2.2f) {
+            softAntiBlockSmooth(srcPixels, smoothPixels, w, h)
+            smoothPixels
+        } else {
+            srcPixels
+        }
+
         val defaultC = when (mode) {
-            CameraMode.STREET -> 0.62f
-            CameraMode.PORTRAIT -> 0.44f
-            CameraMode.NIGHT -> 0.50f
-            else -> 0.54f
+            CameraMode.STREET -> 0.56f
+            CameraMode.PORTRAIT -> 0.42f
+            CameraMode.NIGHT -> 0.48f
+            else -> 0.48f
         }
         val defaultSat = when (mode) {
-            CameraMode.STREET -> 1.55f
-            CameraMode.PORTRAIT -> 1.32f
-            CameraMode.NIGHT -> 1.38f
-            else -> 1.46f
+            CameraMode.STREET -> 1.48f
+            CameraMode.PORTRAIT -> 1.28f
+            CameraMode.NIGHT -> 1.35f
+            else -> 1.38f
         }
         val defaultSharp = when (mode) {
-            CameraMode.STREET -> 1.15f
-            CameraMode.PORTRAIT -> 0.68f
-            CameraMode.NIGHT -> 0.85f
-            else -> 0.92f
+            CameraMode.STREET -> 0.88f
+            CameraMode.PORTRAIT -> 0.55f
+            CameraMode.NIGHT -> 0.72f
+            else -> 0.74f
         }
 
         var cAmt = (proTuning.contrastOverride ?: defaultC).coerceIn(0f, 1f)
         var satAmt = (proTuning.saturationOverride ?: defaultSat).coerceIn(0f, 2.4f)
-        val sharpAmt = (proTuning.sharpnessOverride ?: defaultSharp).coerceIn(0f, 2.2f)
-        val bloomStrength = (proTuning.bloomOverride ?: 0.42f).coerceIn(0f, 0.95f)
+        var sharpAmt = (proTuning.sharpnessOverride ?: defaultSharp).coerceIn(0f, 2.2f)
+        if (digitalZoomFactor > 3f && proTuning.sharpnessOverride == null) {
+            // Soften sharpening slightly at extreme digital zoom to avoid amplifying block edges
+            sharpAmt *= 0.72f
+        }
+        val bloomStrength = (proTuning.bloomOverride ?: 0.38f).coerceIn(0f, 0.95f)
 
         when (preset) {
             FilmPreset.VIVID -> {
@@ -267,7 +317,6 @@ class LightVisionEngine {
             FilmPreset.NATURAL -> Unit
         }
 
-        // Software exposure multiplier (applied for fallback or manual EV/ISO boost)
         val evGain = if (applySoftwareExposure) {
             val isoBoost = proTuning.manualIso?.let { (it / 400f).coerceIn(0.55f, 2.1f) } ?: 1f
             2f.pow(proTuning.evOffset) * isoBoost
@@ -275,18 +324,17 @@ class LightVisionEngine {
             1f
         }
 
-        // Kelvin white balance shift around 5500K neutral
         val kelvinDelta = proTuning.kelvin?.let { (it - 5500f) / 2500f } ?: 0f
         val wbR = (1f + kelvinDelta * 0.14f).coerceIn(0.75f, 1.30f)
         val wbB = (1f - kelvinDelta * 0.14f).coerceIn(0.75f, 1.30f)
 
         val knee = 228f / 255f
-        val blackLift = if (preset == FilmPreset.WARM_FILM) 0.025f else if (preset == FilmPreset.NIGHT || mode == CameraMode.NIGHT) 0.015f else 0.045f
+        val blackLift = if (preset == FilmPreset.WARM_FILM) 0.025f else if (preset == FilmPreset.NIGHT || mode == CameraMode.NIGHT) 0.015f else 0.040f
         for (i in 0 until 256) {
             var x = (i / 255f) * evGain
             x = max(0f, (x - blackLift) / (1f - blackLift))
             if (preset == FilmPreset.NIGHT || mode == CameraMode.NIGHT) {
-                x = x.pow(0.88f) // gentle shadow lift for low light
+                x = x.pow(0.88f)
             }
             val s = x * x * (3f - 2f * x)
             x = x * (1f - cAmt) + s * cAmt
@@ -298,74 +346,81 @@ class LightVisionEngine {
         }
 
         val satDelta = satAmt - 1f
-        for (p in 0 until total) {
-            val px = srcPixels[p]
-            var r = lut[(px ushr 16) and 0xFF] * wbR
-            var g = lut[(px ushr 8) and 0xFF].toFloat()
-            var b = lut[px and 0xFF] * wbB
+        val extractBloom = glowEnabled && bloomStrength > 0.01f
 
-            val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
-            val nLum = (lum / 255f).coerceIn(0f, 1f)
-            val hi = hiTable[(nLum * 1024f).toInt().coerceIn(0, 1024)]
+        // Pass 1: Parallel per-pixel LUT + color grading + bloom extraction
+        runRowParallel(h) { yStart, yEnd ->
+            val pStart = yStart * w
+            val pEnd = yEnd * w
+            for (p in pStart until pEnd) {
+                val px = inputPixels[p]
+                var r = lut[(px ushr 16) and 0xFF] * wbR
+                var g = lut[(px ushr 8) and 0xFF].toFloat()
+                var b = lut[px and 0xFF] * wbB
 
-            if (preset == FilmPreset.MONO) {
-                r = lum
-                g = lum
-                b = lum
-            } else {
-                val satFactor = 1f + satDelta * hi
-                r = lum + (r - lum) * satFactor
-                g = lum + (g - lum) * satFactor
-                b = lum + (b - lum) * satFactor
+                val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                val nLum = (lum / 255f).coerceIn(0f, 1f)
+                val hi = hiTable[(nLum * 1024f).toInt().coerceIn(0, 1024)]
 
-                when (preset) {
-                    FilmPreset.TEAL_ORANGE -> {
-                        if (nLum > 0.35f) {
-                            r += 16f * hi
-                            g += 5f * hi
-                            b -= 10f * hi
-                        } else {
-                            g += 8f * (1f - nLum * 2f)
-                            b += 16f * (1f - nLum * 2f)
-                            r -= 6f * (1f - nLum * 2f)
+                if (preset == FilmPreset.MONO) {
+                    r = lum
+                    g = lum
+                    b = lum
+                } else {
+                    val satFactor = 1f + satDelta * hi
+                    r = lum + (r - lum) * satFactor
+                    g = lum + (g - lum) * satFactor
+                    b = lum + (b - lum) * satFactor
+
+                    when (preset) {
+                        FilmPreset.TEAL_ORANGE -> {
+                            if (nLum > 0.35f) {
+                                r += 16f * hi
+                                g += 5f * hi
+                                b -= 10f * hi
+                            } else {
+                                g += 8f * (1f - nLum * 2f)
+                                b += 16f * (1f - nLum * 2f)
+                                r -= 6f * (1f - nLum * 2f)
+                            }
                         }
-                    }
-                    FilmPreset.WARM_FILM -> {
-                        r += 14f * hi
-                        g += 7f * hi
-                        b -= 6f * hi
-                    }
-                    else -> {
-                        if (nLum > 0.22f && nLum < 0.88f) {
-                            r += 10f * hi
-                            g += 4f * hi
-                        } else if (nLum <= 0.22f) {
-                            b += 8f * (1f - nLum * 3.5f)
+                        FilmPreset.WARM_FILM -> {
+                            r += 14f * hi
+                            g += 7f * hi
+                            b -= 6f * hi
+                        }
+                        else -> {
+                            if (nLum > 0.22f && nLum < 0.88f) {
+                                r += 10f * hi
+                                g += 4f * hi
+                            } else if (nLum <= 0.22f) {
+                                b += 8f * (1f - nLum * 3.5f)
+                            }
                         }
                     }
                 }
-            }
 
-            val ir = r.roundToInt().coerceIn(0, 255)
-            val ig = g.roundToInt().coerceIn(0, 255)
-            val ib = b.roundToInt().coerceIn(0, 255)
-            dstPixels[p] = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
+                val ir = r.roundToInt().coerceIn(0, 255)
+                val ig = g.roundToInt().coerceIn(0, 255)
+                val ib = b.roundToInt().coerceIn(0, 255)
+                dstPixels[p] = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
 
-            if (glowEnabled && bloomStrength > 0.01f) {
-                val peak = max(lum, max(ir, max(ig, ib)) * 0.9f)
-                if (peak > 175f) {
-                    val wt = min(1f, (peak - 175f) / 80f)
-                    val br = (ir * wt).roundToInt().coerceIn(0, 255)
-                    val bg = (ig * wt).roundToInt().coerceIn(0, 255)
-                    val bb = (ib * wt).roundToInt().coerceIn(0, 255)
-                    bloomPixels[p] = (0xFF shl 24) or (br shl 16) or (bg shl 8) or bb
-                } else {
-                    bloomPixels[p] = 0xFF000000.toInt()
+                if (extractBloom) {
+                    val peak = max(lum, max(ir, max(ig, ib)) * 0.9f)
+                    if (peak > 175f) {
+                        val wt = min(1f, (peak - 175f) / 80f)
+                        val br = (ir * wt).roundToInt().coerceIn(0, 255)
+                        val bg = (ig * wt).roundToInt().coerceIn(0, 255)
+                        val bb = (ib * wt).roundToInt().coerceIn(0, 255)
+                        bloomPixels[p] = (0xFF shl 24) or (br shl 16) or (bg shl 8) or bb
+                    } else {
+                        bloomPixels[p] = 0xFF000000.toInt()
+                    }
                 }
             }
         }
 
-        if (glowEnabled && bloomStrength > 0.01f) {
+        if (extractBloom) {
             val bw = max(48, (w * 0.25f).roundToInt())
             val bh = max(48, (h * 0.25f).roundToInt())
 
@@ -398,35 +453,41 @@ class LightVisionEngine {
             )
             bUp.getPixels(bloomPixels, 0, w, 0, 0, w, h)
 
-            for (p in 0 until total) {
-                val basePx = dstPixels[p]
-                val glwPx = bloomPixels[p]
-                val r = screenBlend((basePx ushr 16) and 0xFF, (glwPx ushr 16) and 0xFF, bloomStrength)
-                val g = screenBlend((basePx ushr 8) and 0xFF, (glwPx ushr 8) and 0xFF, bloomStrength)
-                val b = screenBlend(basePx and 0xFF, glwPx and 0xFF, bloomStrength)
-                dstPixels[p] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            runRowParallel(h) { yStart, yEnd ->
+                val pStart = yStart * w
+                val pEnd = yEnd * w
+                for (p in pStart until pEnd) {
+                    val basePx = dstPixels[p]
+                    val glwPx = bloomPixels[p]
+                    val r = screenBlend((basePx ushr 16) and 0xFF, (glwPx ushr 16) and 0xFF, bloomStrength)
+                    val g = screenBlend((basePx ushr 8) and 0xFF, (glwPx ushr 8) and 0xFF, bloomStrength)
+                    val b = screenBlend(basePx and 0xFF, glwPx and 0xFF, bloomStrength)
+                    dstPixels[p] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
             }
         }
 
-        // Edge-preserving 4-neighbor unsharp mask
-        for (y in 0 until h) {
-            val row = y * w
-            val rowU = (if (y > 0) y - 1 else y) * w
-            val rowD = (if (y < h - 1) y + 1 else y) * w
-            for (x in 0 until w) {
-                val xL = if (x > 0) x - 1 else x
-                val xR = if (x < w - 1) x + 1 else x
-                val idx = row + x
-                val pC = dstPixels[idx]
-                val pU = dstPixels[rowU + x]
-                val pD = dstPixels[rowD + x]
-                val pL = dstPixels[row + xL]
-                val pR = dstPixels[row + xR]
+        // Pass 2: Parallel edge-preserving halo-clamped 4-neighbor unsharp mask
+        runRowParallel(h) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val row = y * w
+                val rowU = (if (y > 0) y - 1 else y) * w
+                val rowD = (if (y < h - 1) y + 1 else y) * w
+                for (x in 0 until w) {
+                    val xL = if (x > 0) x - 1 else x
+                    val xR = if (x < w - 1) x + 1 else x
+                    val idx = row + x
+                    val pC = dstPixels[idx]
+                    val pU = dstPixels[rowU + x]
+                    val pD = dstPixels[rowD + x]
+                    val pL = dstPixels[row + xL]
+                    val pR = dstPixels[row + xR]
 
-                val r = sharpen((pC ushr 16) and 0xFF, (pU ushr 16) and 0xFF, (pD ushr 16) and 0xFF, (pL ushr 16) and 0xFF, (pR ushr 16) and 0xFF, sharpAmt)
-                val g = sharpen((pC ushr 8) and 0xFF, (pU ushr 8) and 0xFF, (pD ushr 8) and 0xFF, (pL ushr 8) and 0xFF, (pR ushr 8) and 0xFF, sharpAmt)
-                val b = sharpen(pC and 0xFF, pU and 0xFF, pD and 0xFF, pL and 0xFF, pR and 0xFF, sharpAmt)
-                finPixels[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    val r = sharpen((pC ushr 16) and 0xFF, (pU ushr 16) and 0xFF, (pD ushr 16) and 0xFF, (pL ushr 16) and 0xFF, (pR ushr 16) and 0xFF, sharpAmt)
+                    val g = sharpen((pC ushr 8) and 0xFF, (pU ushr 8) and 0xFF, (pD ushr 8) and 0xFF, (pL ushr 8) and 0xFF, (pR ushr 8) and 0xFF, sharpAmt)
+                    val b = sharpen(pC and 0xFF, pU and 0xFF, pD and 0xFF, pL and 0xFF, pR and 0xFF, sharpAmt)
+                    finPixels[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
             }
         }
 
@@ -451,6 +512,32 @@ class LightVisionEngine {
 
         outBmp.setPixels(finPixels, 0, w, 0, 0, w, h)
         return outBmp.copy(Bitmap.Config.ARGB_8888, false)
+    }
+
+    private fun softAntiBlockSmooth(src: IntArray, dst: IntArray, w: Int, h: Int) {
+        System.arraycopy(src, 0, dst, 0, w * h)
+        runRowParallel(h) { yStart, yEnd ->
+            val ys = max(1, yStart)
+            val ye = min(h - 1, yEnd)
+            for (y in ys until ye) {
+                val row = y * w
+                val rowU = (y - 1) * w
+                val rowD = (y + 1) * w
+                for (x in 1 until w - 1) {
+                    val idx = row + x
+                    val c = src[idx]
+                    val u = src[rowU + x]
+                    val d = src[rowD + x]
+                    val l = src[row + x - 1]
+                    val r = src[row + x + 1]
+                    // 4-2-1 center-weighted kernel removes blocky zoom edges while preserving detail
+                    val cr = ((((c ushr 16) and 0xFF) * 4) + ((u ushr 16) and 0xFF) + ((d ushr 16) and 0xFF) + ((l ushr 16) and 0xFF) + ((r ushr 16) and 0xFF)) / 8
+                    val cg = ((((c ushr 8) and 0xFF) * 4) + ((u ushr 8) and 0xFF) + ((d ushr 8) and 0xFF) + ((l ushr 8) and 0xFF) + ((r ushr 8) and 0xFF)) / 8
+                    val cb = (((c and 0xFF) * 4) + (u and 0xFF) + (d and 0xFF) + (l and 0xFF) + (r and 0xFF)) / 8
+                    dst[idx] = (0xFF shl 24) or (cr shl 16) or (cg shl 8) or cb
+                }
+            }
+        }
     }
 
     private fun applyPreviewDiagnostics(
@@ -588,7 +675,7 @@ class LightVisionEngine {
     ): Bitmap {
         val w = bitmap.width
         val h = bitmap.height
-        val barH = max(56, (h * 0.11f).roundToInt())
+        val barH = max(56, (h * 0.10f).roundToInt())
         val framed = Bitmap.createBitmap(w, h + barH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(framed)
         canvas.drawColor(Color.parseColor("#0A0D12"))
@@ -636,11 +723,12 @@ class LightVisionEngine {
     private fun sharpen(cen: Int, u: Int, d: Int, l: Int, r: Int, sharpAmt: Float): Int {
         val avg = (u + d + l + r) * 0.25f
         val dif = cen - avg
-        return if (abs(dif) < 2f) {
+        return if (abs(dif) < 2.2f) {
             cen
         } else {
+            val clampedDif = dif.coerceIn(-26f, 26f)
             val damp = if (cen > 228) 0.25f else 1f
-            (cen + dif * sharpAmt * damp).roundToInt().coerceIn(0, 255)
+            (cen + clampedDif * sharpAmt * damp).roundToInt().coerceIn(0, 255)
         }
     }
 
@@ -692,5 +780,27 @@ class LightVisionEngine {
         } else {
             Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         }
+    }
+
+    private inline fun runRowParallel(totalRows: Int, crossinline block: (Int, Int) -> Unit) {
+        if (totalRows < 120 || WORKER_COUNT <= 1) {
+            block(0, totalRows)
+            return
+        }
+        val chunkSize = (totalRows + WORKER_COUNT - 1) / WORKER_COUNT
+        val tasks = ArrayList<Callable<Unit>>(WORKER_COUNT)
+        var start = 0
+        while (start < totalRows) {
+            val s = start
+            val e = min(totalRows, s + chunkSize)
+            tasks.add(Callable { block(s, e) })
+            start = e
+        }
+        POOL.invokeAll(tasks)
+    }
+
+    companion object {
+        private val WORKER_COUNT = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        private val POOL = Executors.newFixedThreadPool(WORKER_COUNT)
     }
 }

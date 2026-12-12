@@ -79,17 +79,22 @@ data class CapturedMedia(
     val extension: String,
     val timestampMs: Long,
     val modeLabel: String = "PHOTO",
-    val zoomLabel: String = "1x"
+    val zoomLabel: String = "1x",
+    val savedToGallery: Boolean = false,
+    val savedUriString: String? = null
 )
 
 data class LightVisionUiState(
     val facing: CameraFacing = CameraFacing.REAR,
     val zoom: Float = 1f,
+    val remainingDigitalZoom: Float = 1f,
     val mode: CameraMode = CameraMode.PHOTO,
     val lvEnabled: Boolean = true,
     val glowEnabled: Boolean = true,
     val gridEnabled: Boolean = false,
-    val showStatusPill: Boolean = true,
+    val showStatusPill: Boolean = false,
+    val shutterSoundEnabled: Boolean = true,
+    val shutterFlashTick: Long = 0L,
     val usingFallback: Boolean = true,
     val hasCameraPermission: Boolean = false,
     val hasAudioPermission: Boolean = false,
@@ -113,7 +118,7 @@ data class LightVisionUiState(
     val selectedProTab: ProDrawerTab = ProDrawerTab.MANUAL,
     val showZoomSlider: Boolean = false,
     val focusPoint: FocusPointState? = null,
-    val liveFps: Int = 30,
+    val liveFps: Int = 60,
     val rollDegrees: Float = 0f,
     val lumaHistogram: List<Float> = emptyList(),
     val isNightStacking: Boolean = false,

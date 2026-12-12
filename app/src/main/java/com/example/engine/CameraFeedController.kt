@@ -2,7 +2,14 @@ package com.example.engine
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Matrix
+import android.graphics.Rect
 import android.hardware.camera2.CaptureRequest
+import android.media.ExifInterface
+import android.os.Build
+import android.view.Surface
 import android.view.TextureView
 import android.view.ViewGroup
 import androidx.annotation.OptIn
@@ -12,26 +19,35 @@ import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Manages CameraX Preview binding via a COMPATIBLE (TextureView-backed) PreviewView,
- * plus Tap-to-Focus, Exposure Compensation, Torch/Flash, Continuous Zoom, and Camera2
- * manual ISO / Shutter / Video Stabilization controls.
+ * Manages CameraX Preview + ImageCapture (full-resolution sensor JPEG capture).
+ * Uses TextureView PreviewView for GPU-decoded live preview at full native screen resolution,
+ * and ImageCapture + BitmapRegionDecoder for crystal-clear 1x and 100x captured photos.
  */
 class CameraFeedController(
     private val context: Context
 ) {
+    private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var cameraProvider: ProcessCameraProvider? = null
     private var boundCamera: Camera? = null
+    private var imageCapture: ImageCapture? = null
     private var currentPreviewView: PreviewView? = null
     private var streamObserver: Observer<PreviewView.StreamState>? = null
 
@@ -75,12 +91,24 @@ class CameraFeedController(
                     return@addListener
                 }
 
-                val preview = Preview.Builder().build().apply {
-                    surfaceProvider = previewView.surfaceProvider
-                }
+                val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
+                val preview = Preview.Builder()
+                    .setTargetRotation(rotation)
+                    .build()
+                    .apply {
+                        surfaceProvider = previewView.surfaceProvider
+                    }
+
+                val capture = ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .setJpegQuality(95)
+                    .setTargetRotation(rotation)
+                    .setFlashMode(mapFlashMode(flashMode))
+                    .build()
+                imageCapture = capture
 
                 provider.unbindAll()
-                val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview)
+                val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, capture)
                 boundCamera = camera
                 applyHardwareZoom(desiredZoom)
                 applyTorch(flashMode)
@@ -92,22 +120,175 @@ class CameraFeedController(
         }, ContextCompat.getMainExecutor(context))
     }
 
-    fun grabPreviewBitmap(maxLongSide: Int = 540): Bitmap? {
+    /**
+     * Captures the current GPU-rendered PreviewView frame on the Main thread.
+     * When `fullNativeResolution` is true (used for digital zoom cropping), reads the full
+     * TextureView surface resolution BEFORE zooming so pixels aren't discarded prematurely.
+     */
+    fun grabPreviewBitmap(maxLongSide: Int = 960, fullNativeResolution: Boolean = false): Bitmap? {
         val pv = currentPreviewView ?: return null
         val w = pv.width
         val h = pv.height
         if (w <= 0 || h <= 0) return null
 
-        val scale = minOf(1f, maxLongSide.toFloat() / max(w, h))
-        val targetW = max(16, (w * scale).roundToInt())
-        val targetH = max(16, (h * scale).roundToInt())
-
         val tv = findTextureView(pv)
-        return if (tv != null && tv.isAvailable) {
-            tv.getBitmap(targetW, targetH)
+        return if (fullNativeResolution) {
+            if (tv != null && tv.isAvailable) tv.bitmap else pv.bitmap
         } else {
-            pv.bitmap
+            val scale = minOf(1f, maxLongSide.toFloat() / max(w, h))
+            val targetW = max(16, (w * scale).roundToInt())
+            val targetH = max(16, (h * scale).roundToInt())
+            if (tv != null && tv.isAvailable) {
+                tv.getBitmap(targetW, targetH)
+            } else {
+                pv.bitmap
+            }
         }
+    }
+
+    /**
+     * Captures a full-resolution photo via CameraX ImageCapture, crops the center region
+     * for any remaining digital zoom using BitmapRegionDecoder (preserving full sensor pixels
+     * even on 10x-100x zoom), and applies EXIF orientation & front-camera mirroring.
+     */
+    suspend fun captureFullResBitmap(
+        remainingDigitalZoom: Float,
+        mirrorFront: Boolean,
+        maxOutputLongSide: Int = 2048
+    ): Bitmap? {
+        val cap = imageCapture ?: return null
+        val tempFile = File(context.cacheDir, "raw_capture_${System.currentTimeMillis()}.jpg")
+        val savedOk = suspendCancellableCoroutine { cont ->
+            val options = ImageCapture.OutputFileOptions.Builder(tempFile).build()
+            cap.takePicture(
+                options,
+                captureExecutor,
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                        if (cont.isActive) cont.resume(true)
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                }
+            )
+        }
+        if (!savedOk || !tempFile.exists() || tempFile.length() == 0L) {
+            tempFile.delete()
+            return null
+        }
+
+        return try {
+            decodeCroppedAndOriented(
+                file = tempFile,
+                digitalZoom = remainingDigitalZoom,
+                mirrorFront = mirrorFront,
+                maxOutputLongSide = maxOutputLongSide
+            )
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    private fun decodeCroppedAndOriented(
+        file: File,
+        digitalZoom: Float,
+        mirrorFront: Boolean,
+        maxOutputLongSide: Int
+    ): Bitmap? {
+        val path = file.absolutePath
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        val rawW = bounds.outWidth
+        val rawH = bounds.outHeight
+        if (rawW <= 0 || rawH <= 0) return null
+
+        val z = max(1f, digitalZoom)
+        val decoded: Bitmap = if (z > 1.08f) {
+            val cropW = max(24, (rawW / z).roundToInt()).coerceAtMost(rawW)
+            val cropH = max(24, (rawH / z).roundToInt()).coerceAtMost(rawH)
+            val left = ((rawW - cropW) / 2).coerceIn(0, rawW - 1)
+            val top = ((rawH - cropH) / 2).coerceIn(0, rawH - 1)
+            val rect = Rect(left, top, (left + cropW).coerceAtMost(rawW), (top + cropH).coerceAtMost(rawH))
+
+            val sampleSize = computeInSampleSize(cropW, cropH, maxOutputLongSide)
+            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val regionDecoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                BitmapRegionDecoder.newInstance(path)
+            } else {
+                @Suppress("DEPRECATION")
+                BitmapRegionDecoder.newInstance(path, false)
+            }
+            try {
+                regionDecoder?.decodeRegion(rect, opts)
+            } finally {
+                regionDecoder?.recycle()
+            }
+        } else {
+            val sampleSize = computeInSampleSize(rawW, rawH, maxOutputLongSide)
+            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            BitmapFactory.decodeFile(path, opts)
+        } ?: return null
+
+        val exif = ExifInterface(path)
+        val orientation = exif.getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL
+        )
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+        }
+        if (mirrorFront) {
+            matrix.postScale(-1f, 1f)
+        }
+
+        val oriented = if (!matrix.isIdentity) {
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated !== decoded) decoded.recycle()
+            rotated
+        } else {
+            decoded
+        }
+
+        val ow = oriented.width
+        val oh = oriented.height
+        val maxDim = max(ow, oh)
+        return if (maxDim > maxOutputLongSide) {
+            val scale = maxOutputLongSide.toFloat() / maxDim.toFloat()
+            val scaled = Bitmap.createScaledBitmap(
+                oriented,
+                max(16, (ow * scale).roundToInt()),
+                max(16, (oh * scale).roundToInt()),
+                true
+            )
+            if (scaled !== oriented) oriented.recycle()
+            scaled
+        } else {
+            oriented
+        }
+    }
+
+    private fun computeInSampleSize(w: Int, h: Int, targetMax: Int): Int {
+        var sample = 1
+        val longSide = max(w, h)
+        while ((longSide / (sample * 2)) >= targetMax) {
+            sample *= 2
+        }
+        return sample
     }
 
     private fun findTextureView(group: ViewGroup): TextureView? {
@@ -165,11 +346,20 @@ class CameraFeedController(
     }
 
     fun applyTorch(flashMode: FlashMode) {
+        imageCapture?.flashMode = mapFlashMode(flashMode)
         val camera = boundCamera ?: return
         try {
             if (!camera.cameraInfo.hasFlashUnit()) return
             camera.cameraControl.enableTorch(flashMode == FlashMode.TORCH)
         } catch (_: Throwable) {
+        }
+    }
+
+    private fun mapFlashMode(flashMode: FlashMode): Int {
+        return when (flashMode) {
+            FlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
+            FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+            FlashMode.TORCH -> ImageCapture.FLASH_MODE_ON
         }
     }
 
@@ -225,10 +415,12 @@ class CameraFeedController(
         }
         streamObserver = null
         boundCamera = null
+        imageCapture = null
     }
 
     fun shutdown() {
         unbind()
         currentPreviewView = null
+        captureExecutor.shutdown()
     }
 }

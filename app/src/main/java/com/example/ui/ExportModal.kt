@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
@@ -81,6 +82,7 @@ fun ExportPreviewModal(
     onSelectGalleryItem: (CapturedMedia) -> Unit,
     onDeleteCapture: (CapturedMedia) -> Unit,
     onExport: () -> Unit,
+    onOpenSystemGallery: () -> Unit,
     onShare: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -89,8 +91,8 @@ fun ExportPreviewModal(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.88f))
-            .padding(18.dp)
+            .background(Color.Black.copy(alpha = 0.92f))
+            .padding(16.dp)
             .testTag("export_modal"),
         contentAlignment = Alignment.Center
     ) {
@@ -122,16 +124,17 @@ fun ExportPreviewModal(
                             color = TextPrimary
                         )
                         val subtitle = if (showGalleryGrid) {
-                            "${galleryItems.size} SAVED IN STUDIO"
+                            "${galleryItems.size} PHOTOS & VIDEOS"
                         } else if (media != null) {
-                            "${media.modeLabel} • ${media.zoomLabel} • ${media.extension.uppercase()}"
+                            val savedTag = if (media.savedToGallery) " • SAVED IN GALLERY" else ""
+                            "${media.modeLabel} • ${media.zoomLabel} • ${media.extension.uppercase()}$savedTag"
                         } else {
                             ""
                         }
                         Text(
                             text = subtitle,
                             style = MaterialTheme.typography.labelSmall,
-                            color = AmberGold
+                            color = if (media?.savedToGallery == true && !showGalleryGrid) EmeraldLive else AmberGold
                         )
                     }
 
@@ -340,7 +343,7 @@ fun ExportPreviewModal(
                         }
 
                         Button(
-                            onClick = onExport,
+                            onClick = if (media.savedToGallery) onOpenSystemGallery else onExport,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = AmberGold,
                                 contentColor = Color.Black
@@ -351,13 +354,15 @@ fun ExportPreviewModal(
                                 .testTag("btn_modal_export")
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Download,
+                                imageVector = if (media.savedToGallery) Icons.Filled.PhotoLibrary else Icons.Filled.Download,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = stringResource(R.string.btn_export),
+                                text = stringResource(
+                                    if (media.savedToGallery) R.string.btn_export else R.string.btn_save_copy
+                                ),
                                 style = MaterialTheme.typography.labelLarge
                             )
                         }

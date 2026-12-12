@@ -3,9 +3,11 @@ package com.example.ui
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -39,7 +41,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -285,23 +292,41 @@ fun CaptureActionRow(
         label = "shutterInnerColor"
     )
 
+    val thumbPop = remember { Animatable(1f) }
+    LaunchedEffect(lastCapture?.timestampMs) {
+        if (lastCapture != null) {
+            thumbPop.snapTo(1.22f)
+            thumbPop.animateTo(1f, animationSpec = spring(dampingRatio = 0.5f, stiffness = 420f))
+        }
+    }
+
+    var flipAngle by remember { mutableFloatStateOf(0f) }
+    val animatedFlip by animateFloatAsState(
+        targetValue = flipAngle,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 320f),
+        label = "camSwitchFlip"
+    )
+
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Gallery / Last capture thumbnail button
-        Box(contentAlignment = Alignment.TopEnd) {
+        // Gallery / Last capture thumbnail button (pops when saved directly to Gallery)
+        Box(
+            contentAlignment = Alignment.TopEnd,
+            modifier = Modifier.scale(thumbPop.value)
+        ) {
             Surface(
-                shape = RoundedCornerShape(14.dp),
+                shape = CircleShape,
                 color = GlassSurfaceElevated,
                 border = BorderStroke(
-                    1.5.dp,
-                    if (lastCapture != null) AmberGold.copy(alpha = 0.65f) else GlassBorder
+                    2.dp,
+                    if (lastCapture != null) AmberGold.copy(alpha = 0.8f) else GlassBorder
                 ),
                 modifier = Modifier
                     .size(54.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(CircleShape)
                     .clickable(
                         enabled = lastCapture != null || galleryCount > 0,
                         onClick = onOpenLastPreview
@@ -346,7 +371,7 @@ fun CaptureActionRow(
                 Surface(
                     shape = CircleShape,
                     color = AmberGold,
-                    modifier = Modifier.padding(2.dp)
+                    modifier = Modifier.padding(1.dp)
                 ) {
                     Text(
                         text = galleryCount.toString(),
@@ -404,7 +429,11 @@ fun CaptureActionRow(
                 .alpha(if (isRecording) 0.4f else 1f)
         ) {
             IconButton(
-                onClick = onSwitchCamera,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    flipAngle += 180f
+                    onSwitchCamera()
+                },
                 enabled = !isRecording,
                 modifier = Modifier
                     .fillMaxSize()
@@ -413,7 +442,8 @@ fun CaptureActionRow(
                 Icon(
                     imageVector = Icons.Filled.Cameraswitch,
                     contentDescription = stringResource(R.string.cd_switch_camera),
-                    tint = TextPrimary
+                    tint = TextPrimary,
+                    modifier = Modifier.graphicsLayer { rotationZ = animatedFlip }
                 )
             }
         }

@@ -451,21 +451,21 @@ fun TopHudBar(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (uiState.showStatusPill) {
-                val sourceName = when {
-                    uiState.usingFallback -> stringResource(R.string.status_live_preview)
-                    uiState.facing == CameraFacing.FRONT -> stringResource(R.string.status_live_front)
-                    else -> stringResource(R.string.status_live_rear)
-                }
-                val isoStr = uiState.proTuning.manualIso?.let { "ISO$it" } ?: "AUTO"
-                val evStr = "%+.1fEV".format(uiState.proTuning.evOffset)
-                val telemetry = "$sourceName • ${uiState.liveFps}FPS • $isoStr • $evStr"
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (uiState.showStatusPill) {
+                    val sourceName = when {
+                        uiState.usingFallback -> stringResource(R.string.status_live_preview)
+                        uiState.facing == CameraFacing.FRONT -> stringResource(R.string.status_live_front)
+                        else -> stringResource(R.string.status_live_rear)
+                    }
+                    val isoStr = uiState.proTuning.manualIso?.let { "ISO$it" } ?: "AUTO"
+                    val evStr = "%+.1fEV".format(uiState.proTuning.evOffset)
+                    val telemetry = "$sourceName • ${uiState.liveFps}FPS • $isoStr • $evStr"
 
-                Row(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = GlassSurface,
@@ -483,29 +483,27 @@ fun TopHudBar(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                         )
                     }
+                }
 
-                    if (!uiState.hasCameraPermission) {
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = AmberGold.copy(alpha = 0.22f),
-                            border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.7f)),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .clickable(onClick = onRequestCameraPermission)
-                                .testTag("btn_enable_camera")
-                        ) {
-                            Text(
-                                text = stringResource(R.string.btn_grant_camera),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = AmberGold,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
-                        }
+                if (!uiState.hasCameraPermission) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = AmberGold.copy(alpha = 0.22f),
+                        border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable(onClick = onRequestCameraPermission)
+                            .testTag("btn_enable_camera")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.btn_grant_camera),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberGold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
                     }
                 }
-            } else {
-                Spacer(modifier = Modifier.weight(1f))
             }
 
             Row(

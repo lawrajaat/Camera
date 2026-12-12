@@ -2,10 +2,17 @@ package com.example.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.RenderEffect
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -35,15 +42,22 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -55,12 +69,15 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.engine.CameraMode
+import com.example.engine.FilmPreset
+import com.example.engine.LightVisionUiState
 import com.example.ui.theme.AmberGold
-import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassSurface
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ObsidianBg
 import com.example.viewmodel.LightVisionViewModel
+import kotlinx.coroutines.delay
+import kotlin.math.abs
 
 @Composable
 fun LightVisionScreen(
@@ -69,14 +86,25 @@ fun LightVisionScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val haptic = LocalHapticFeedback.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val liveFrame by viewModel.liveFrame.collectAsStateWithLifecycle()
     val lastThumbBitmap by viewModel.lastThumbBitmap.collectAsStateWithLifecycle()
+    val latestUiState by rememberUpdatedState(uiState)
 
     val previewView = remember(context) {
         PreviewView(context).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+    }
+
+    var showShutterBlink by remember { mutableStateOf(false) }
+    LaunchedEffect(uiState.shutterFlashTick) {
+        if (uiState.shutterFlashTick > 0L) {
+            showShutterBlink = true
+            delay(85L)
+            showShutterBlink = false
         }
     }
 
@@ -115,6 +143,25 @@ fun LightVisionScreen(
         }
     }
 
+    val animatedDigitalZoom by animateFloatAsState(
+        targetValue = uiState.remainingDigitalZoom.coerceIn(1f, 50f),
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+        label = "gpuDigitalZoom"
+    )
+
+    val gpuRenderEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        remember(
+            uiState.lvEnabled,
+            uiState.mode,
+            uiState.filmPreset,
+            uiState.proTuning
+        ) {
+            buildGpuColorRenderEffect(uiState)
+        }
+    } else {
+        null
+    }
+
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
@@ -122,14 +169,34 @@ fun LightVisionScreen(
     ) {
         val isLandscapeExpanded = maxWidth > 680.dp && maxWidth > maxHeight
 
-        // Full-bleed live processed viewfinder with pinch-to-zoom and tap-to-focus
+        // Full-bleed live viewfinder with pinch-to-zoom, swipe-to-switch-mode, tap-to-focus & quick EV drag
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    detectTransformGestures { _, _, zoomChange, _ ->
-                        if (zoomChange != 1f) {
-                            viewModel.setZoom(uiState.zoom * zoomChange)
+                    var panAccumX = 0f
+                    var lastSwipeAtMs = 0L
+                    detectTransformGestures { _, pan, zoomChange, _ ->
+                        val cur = latestUiState
+                        if (abs(zoomChange - 1f) > 0.008f) {
+                            viewModel.setZoom(cur.zoom * zoomChange)
+                            panAccumX = 0f
+                        } else if (!cur.splitCompareEnabled && !cur.showProDrawer) {
+                            if (cur.focusPoint != null && abs(pan.y) > abs(pan.x) * 1.4f && abs(pan.y) > 2f) {
+                                val deltaEv = -pan.y / 320f
+                                viewModel.updateProTuning { cfg ->
+                                    cfg.copy(evOffset = (cfg.evOffset + deltaEv).coerceIn(-2f, 2f))
+                                }
+                            } else {
+                                panAccumX += pan.x
+                                val now = System.currentTimeMillis()
+                                if (abs(panAccumX) > 120f && (now - lastSwipeAtMs) > 360L) {
+                                    lastSwipeAtMs = now
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.stepMode(if (panAccumX < 0f) 1 else -1)
+                                    panAccumX = 0f
+                                }
+                            }
                         }
                     }
                 }
@@ -141,13 +208,35 @@ fun LightVisionScreen(
                     }
                 }
         ) {
+            val showNativePassthrough = !uiState.usingFallback &&
+                uiState.hasCameraPermission &&
+                !uiState.splitCompareEnabled &&
+                !uiState.focusPeakingEnabled &&
+                !uiState.zebraEnabled &&
+                !uiState.isRecording
+
             AndroidView(
                 factory = { previewView },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        clip = true
+                        if (showNativePassthrough) {
+                            scaleX = animatedDigitalZoom
+                            scaleY = animatedDigitalZoom
+                            if (gpuRenderEffect != null) {
+                                renderEffect = gpuRenderEffect
+                            }
+                        } else {
+                            scaleX = 1f
+                            scaleY = 1f
+                            renderEffect = null
+                        }
+                    }
             )
 
             val frame = liveFrame
-            if (frame != null && !frame.isRecycled) {
+            if (!showNativePassthrough && frame != null && !frame.isRecycled) {
                 Image(
                     bitmap = frame.asImageBitmap(),
                     contentDescription = stringResource(R.string.cd_live_viewfinder),
@@ -155,6 +244,14 @@ fun LightVisionScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .testTag("live_canvas")
+                )
+            }
+
+            if (showShutterBlink) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.85f))
                 )
             }
 
@@ -211,13 +308,13 @@ fun LightVisionScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(176.dp)
+                    .height(160.dp)
                     .align(Alignment.TopCenter)
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
-                                Color.Black.copy(alpha = 0.80f),
-                                Color.Black.copy(alpha = 0.35f),
+                                Color.Black.copy(alpha = 0.72f),
+                                Color.Black.copy(alpha = 0.25f),
                                 Color.Transparent
                             )
                         )
@@ -227,14 +324,14 @@ fun LightVisionScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(280.dp)
+                    .height(260.dp)
                     .align(Alignment.BottomCenter)
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
                                 Color.Transparent,
-                                Color.Black.copy(alpha = 0.45f),
-                                Color.Black.copy(alpha = 0.90f)
+                                Color.Black.copy(alpha = 0.40f),
+                                Color.Black.copy(alpha = 0.88f)
                             )
                         )
                     )
@@ -311,6 +408,7 @@ fun LightVisionScreen(
                             onToggleLevel = viewModel::toggleLevel,
                             onToggleWatermark = viewModel::toggleWatermark,
                             onToggleMic = viewModel::toggleMic,
+                            onToggleShutterSound = viewModel::toggleShutterSound,
                             modifier = Modifier.padding(bottom = 12.dp)
                         )
                     }
@@ -401,7 +499,8 @@ fun LightVisionScreen(
                             onToggleHistogram = viewModel::toggleHistogram,
                             onToggleLevel = viewModel::toggleLevel,
                             onToggleWatermark = viewModel::toggleWatermark,
-                            onToggleMic = viewModel::toggleMic
+                            onToggleMic = viewModel::toggleMic,
+                            onToggleShutterSound = viewModel::toggleShutterSound
                         )
                     }
 
@@ -453,8 +552,75 @@ fun LightVisionScreen(
                 onSelectGalleryItem = viewModel::selectGalleryItem,
                 onDeleteCapture = viewModel::deleteCapture,
                 onExport = viewModel::exportLastCapture,
+                onOpenSystemGallery = viewModel::openInSystemGallery,
                 onShare = viewModel::shareLastCapture
             )
         }
     }
+}
+
+@RequiresApi(Build.VERSION_CODES.S)
+private fun buildGpuColorRenderEffect(uiState: LightVisionUiState): androidx.compose.ui.graphics.RenderEffect? {
+    val tuning = uiState.proTuning
+    val preset = uiState.filmPreset
+    val lv = uiState.lvEnabled
+
+    if (!lv && preset == FilmPreset.NATURAL && tuning.contrastOverride == null &&
+        tuning.saturationOverride == null && tuning.kelvin == null
+    ) {
+        return null
+    }
+
+    val matrix = ColorMatrix()
+    var sat = tuning.saturationOverride ?: when {
+        !lv -> 1f
+        uiState.mode == CameraMode.STREET -> 1.18f
+        uiState.mode == CameraMode.PORTRAIT -> 1.08f
+        else -> 1.14f
+    }
+    var contrast = if (lv) 1.08f else 1f
+    tuning.contrastOverride?.let { c ->
+        contrast = 0.78f + c * 0.55f
+    }
+
+    when (preset) {
+        FilmPreset.VIVID -> {
+            sat *= 1.18f
+            contrast *= 1.08f
+        }
+        FilmPreset.MONO -> {
+            sat = 0f
+            contrast *= 1.12f
+        }
+        FilmPreset.NIGHT -> {
+            contrast *= 0.96f
+        }
+        FilmPreset.WARM_FILM -> {
+            sat *= 0.95f
+        }
+        FilmPreset.TEAL_ORANGE -> {
+            sat *= 1.06f
+            contrast *= 1.06f
+        }
+        FilmPreset.NATURAL -> Unit
+    }
+
+    val satMatrix = ColorMatrix().apply { setSaturation(sat.coerceIn(0f, 2f)) }
+    matrix.postConcat(satMatrix)
+
+    val translate = (-0.5f * contrast + 0.5f) * 255f
+    val kelvinDelta = tuning.kelvin?.let { (it - 5500f) / 3000f } ?: 0f
+    val rScale = (1f + kelvinDelta * 0.14f).coerceIn(0.8f, 1.25f)
+    val bScale = (1f - kelvinDelta * 0.14f).coerceIn(0.8f, 1.25f)
+    val gradeMatrix = ColorMatrix(
+        floatArrayOf(
+            contrast * rScale, 0f, 0f, 0f, translate,
+            0f, contrast, 0f, 0f, translate,
+            0f, 0f, contrast * bScale, 0f, translate,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+    matrix.postConcat(gradeMatrix)
+
+    return RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(matrix)).asComposeRenderEffect()
 }
