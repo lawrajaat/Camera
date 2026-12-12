@@ -1,0 +1,708 @@
+Build a complete, responsive 100x Light Vision Live Camera web application where the enhancement look is ALWAYS ON from the moment the camera starts—not applied only after capture or export.
+
+Core requirements:
+1. Always-On 100x Light Vision Live Engine:
+   - Process live camera frames and video streams in real time on HTML5 Canvas before displaying them in the viewfinder.
+   - Apply deep obsidian shadow contrast, S-curve HDR tone mapping, >228 highlight roll-off protection so bright areas never clip to flat white, vibrant color grading (rich reds, golds, and deep cyan/blue shadows), luminous Light Vision glow (>175 luminance soft bloom blended cleanly), and crisp edge-aware sharpening.
+   - Whatever is captured as a photo or recorded as a video must already have this exact 100x Light Vision quality from start to finish.
+
+2. Clean Mobile-First Camera UI:
+   - Full-screen dark camera interface with top quick toggles (Light Vision Glow toggle, LV 100x status badge, rule-of-thirds grid toggle, status toggle).
+   - Center viewfinder with live canvas, recording timer badge when recording video, and 1x / 2x zoom selector pill.
+   - Bottom mode strip (STREET, VIDEO, PHOTO, PORTRAIT) where the active mode subtly tunes contrast/sharpness while keeping the 100x Light Vision look active.
+   - Bottom action row with last-capture thumbnail preview on the left, large shutter button in the center (tap for photo in PHOTO/STREET/PORTRAIT, start/stop recording in VIDEO), and front/rear camera switch button on the right.
+
+3. Instant Preview & Export:
+   - Provide a clean post-capture/post-recording modal with Retake and Export buttons to download the enhanced photo (PNG) or video (WebM/MP4) directly.
+   - Include a smooth simulated live camera fallback if camera permission is denied or unavailable in the preview environment.
+
+Use the following reference implementation and keep it working seamlessly:
+
+<!DOCTYPE html>
+<html lang="bn" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>100x Light Vision Live Camera</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=Inter:wght@500;600;700;800&family=JetBrains+Mono:wght@500;700;800&display=swap" rel="stylesheet">
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['"Hind Siliguri"', 'Inter', 'sans-serif'],
+                        mono: ['"JetBrains Mono"', 'monospace'],
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        html, body {
+            background-color: #000000;
+            color: #f8fafc;
+            margin: 0;
+            padding: 0;
+            height: 100%;
+            overflow: hidden;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+        .no-scrollbar::-webkit-scrollbar {
+            display: none;
+        }
+        .no-scrollbar {
+            -ms-overflow-style: none;
+            scrollbar-width: none;
+        }
+        @keyframes shutterPulse {
+            0%, 100% { transform: scale(1); }
+            50% { transform: scale(0.92); }
+        }
+        .recording-pulse {
+            animation: shutterPulse 1.1s ease-in-out infinite;
+        }
+    </style>
+</head>
+<body class="h-screen w-screen flex flex-col justify-between bg-black text-white overflow-hidden">
+
+    <!-- Top Camera Bar -->
+    <header class="z-30 px-4 pt-3 pb-2 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/60 to-transparent">
+        <button id="btn-glow-toggle" type="button" class="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition cursor-pointer" title="লাইট ভিশন গ্লো">
+            <i id="glow-icon" data-lucide="zap" class="w-5 h-5 text-amber-300"></i>
+        </button>
+
+        <button id="btn-lv-toggle" type="button" class="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer" title="100x Light Vision">
+            <span class="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+            <span>LV 100x ON</span>
+        </button>
+
+        <button id="btn-grid-toggle" type="button" class="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition cursor-pointer" title="গ্রিড লাইন">
+            <i data-lucide="grid-3x3" class="w-5 h-5 text-slate-200"></i>
+        </button>
+
+        <button id="btn-info-toggle" type="button" class="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition cursor-pointer" title="স্ট্যাটাস">
+            <i data-lucide="menu" class="w-5 h-5 text-slate-200"></i>
+        </button>
+    </header>
+
+    <!-- Main Camera Viewfinder -->
+    <main class="relative flex-1 w-full flex flex-col items-center justify-center overflow-hidden bg-[#05070c]">
+        <!-- Live Enhanced Canvas (Always-on 100x Light Vision Quality) -->
+        <div class="relative w-full h-full flex items-center justify-center overflow-hidden">
+            <canvas id="live-canvas" class="w-full h-full object-contain"></canvas>
+
+            <!-- Rule of Thirds Grid -->
+            <div id="camera-grid" class="hidden pointer-events-none absolute inset-0 grid grid-cols-3 grid-rows-3">
+                <div class="border-r border-b border-white/15"></div>
+                <div class="border-r border-b border-white/15"></div>
+                <div class="border-b border-white/15"></div>
+                <div class="border-r border-b border-white/15"></div>
+                <div class="border-r border-b border-white/15"></div>
+                <div class="border-b border-white/15"></div>
+                <div class="border-r border-white/15"></div>
+                <div class="border-r border-white/15"></div>
+                <div></div>
+            </div>
+
+            <!-- Recording Timer Badge -->
+            <div id="rec-badge" class="hidden absolute top-3 left-1/2 -translate-x-1/2 px-3.5 py-1 rounded-full bg-rose-600/90 text-white font-mono text-xs font-extrabold flex items-center gap-2 shadow-lg">
+                <span class="w-2.5 h-2.5 rounded-full bg-white animate-pulse"></span>
+                <span id="rec-timer">00:00</span>
+            </div>
+
+            <!-- Camera Status / Permission Pill -->
+            <div id="cam-status-pill" class="hidden absolute top-3 left-3 px-2.5 py-1 rounded-lg bg-black/65 border border-white/15 text-[11px] font-mono text-emerald-300">
+                LIVE 100x
+            </div>
+        </div>
+
+        <!-- Zoom Selector Pill (1x / 2x) -->
+        <div class="z-20 mb-2 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/70 border border-white/15 backdrop-blur-md">
+            <button type="button" data-zoom="1" class="zoom-pill px-2.5 py-1 rounded-full text-xs font-mono font-bold bg-amber-400 text-black cursor-pointer">1x</button>
+            <button type="button" data-zoom="2" class="zoom-pill px-2.5 py-1 rounded-full text-xs font-mono font-bold text-slate-200 hover:bg-white/10 cursor-pointer">2</button>
+        </div>
+
+        <!-- Hidden Raw Video Element -->
+        <video id="raw-video" playsinline autoplay muted class="hidden"></video>
+    </main>
+
+    <!-- Bottom Camera Controls -->
+    <footer class="z-30 bg-black/95 pt-2 pb-4 px-4 border-t border-white/10">
+        <!-- Mode Strip -->
+        <div id="mode-strip" class="flex items-center justify-center gap-6 text-xs font-bold tracking-wider uppercase mb-4 overflow-x-auto no-scrollbar">
+            <button type="button" data-mode="STREET" class="mode-btn text-slate-400 hover:text-white transition cursor-pointer shrink-0">STREET</button>
+            <button type="button" data-mode="VIDEO" class="mode-btn text-slate-400 hover:text-white transition cursor-pointer shrink-0">VIDEO</button>
+            <button type="button" data-mode="PHOTO" class="mode-btn text-amber-400 transition cursor-pointer shrink-0">PHOTO</button>
+            <button type="button" data-mode="PORTRAIT" class="mode-btn text-slate-400 hover:text-white transition cursor-pointer shrink-0">PORTRAIT</button>
+        </div>
+
+        <!-- Gallery Preview + Shutter + Camera Flip -->
+        <div class="max-w-md mx-auto flex items-center justify-between px-4">
+            <!-- Last Capture Preview & Instant Export -->
+            <button id="btn-last-preview" type="button" class="w-12 h-12 rounded-xl bg-slate-900 border border-white/20 overflow-hidden flex items-center justify-center relative cursor-pointer shrink-0" title="সর্বশেষ ক্যাপচার এক্সপোর্ট">
+                <img id="last-thumb-img" src="" alt="" class="hidden w-full h-full object-cover">
+                <video id="last-thumb-vid" src="" muted playsinline loop class="hidden w-full h-full object-cover"></video>
+                <i id="last-thumb-placeholder" data-lucide="image" class="w-5 h-5 text-slate-500"></i>
+            </button>
+
+            <!-- Main Shutter Button -->
+            <button id="btn-shutter" type="button" class="w-18 h-18 w-[72px] h-[72px] rounded-full border-4 border-white flex items-center justify-center p-1 cursor-pointer transition active:scale-95 shrink-0" aria-label="Capture">
+                <span id="shutter-inner" class="w-full h-full rounded-full bg-white transition-all duration-150 block"></span>
+            </button>
+
+            <!-- Switch Camera (Back / Front) -->
+            <button id="btn-switch-cam" type="button" class="w-12 h-12 rounded-full bg-white/12 hover:bg-white/22 flex items-center justify-center transition cursor-pointer shrink-0" title="ক্যামেরা ঘোরান">
+                <i data-lucide="refresh-cw" class="w-5 h-5 text-white"></i>
+            </button>
+        </div>
+    </footer>
+
+    <!-- Quick Capture / Export Modal (Opens automatically after Capture / Record) -->
+    <div id="export-modal" class="hidden fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4">
+        <div class="w-full max-w-md rounded-2xl bg-[#0a1222] border border-emerald-400/35 p-4 flex flex-col gap-3.5 shadow-2xl">
+            <div class="flex items-center justify-between">
+                <span class="text-sm font-bold text-emerald-300 flex items-center gap-1.5">
+                    <i data-lucide="sparkles" class="w-4 h-4"></i>
+                    <span>100x Light Vision আউটপুট</span>
+                </span>
+                <button id="btn-close-modal" type="button" class="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer">
+                    <i data-lucide="x" class="w-4 h-4 text-white"></i>
+                </button>
+            </div>
+
+            <div class="w-full max-h-[58vh] rounded-xl overflow-hidden bg-black border border-white/10 flex items-center justify-center">
+                <img id="modal-img" src="" alt="" class="hidden max-w-full max-h-[56vh] object-contain">
+                <video id="modal-vid" src="" controls autoplay loop playsinline class="hidden max-w-full max-h-[56vh] object-contain"></video>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2.5">
+                <button id="btn-modal-retake" type="button" class="py-3 px-4 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 text-sm font-bold cursor-pointer">
+                    আবার তুলুন
+                </button>
+                <button id="btn-modal-export" type="button" class="py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-400 to-sky-400 text-slate-950 text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer">
+                    <i data-lucide="download" class="w-4 h-4"></i>
+                    <span>এক্সপোর্ট করুন</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <canvas id="work-canvas" class="hidden"></canvas>
+    <canvas id="bloom-canvas" class="hidden"></canvas>
+
+    <script>
+        lucide.createIcons();
+
+        const state = {
+            facingMode: 'environment',
+            zoom: 1,
+            mode: 'PHOTO', // STREET | VIDEO | PHOTO | PORTRAIT
+            lvEnabled: true,
+            glowEnabled: true,
+            gridEnabled: false,
+            stream: null,
+            usingFallback: false,
+            isRecording: false,
+            mediaRecorder: null,
+            recordedChunks: [],
+            recStartTime: 0,
+            recTimerInterval: null,
+            lastCaptureUrl: null,
+            lastCaptureType: null, // 'image' | 'video'
+            lastCaptureExt: 'png',
+            animId: null
+        };
+
+        const rawVideo = document.getElementById('raw-video');
+        const liveCanvas = document.getElementById('live-canvas');
+        const liveCtx = liveCanvas.getContext('2d', { willReadFrequently: true });
+        const workCanvas = document.getElementById('work-canvas');
+        const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+        const bloomCanvas = document.getElementById('bloom-canvas');
+
+        const cameraGrid = document.getElementById('camera-grid');
+        const camStatusPill = document.getElementById('cam-status-pill');
+        const recBadge = document.getElementById('rec-badge');
+        const recTimer = document.getElementById('rec-timer');
+        const shutterInner = document.getElementById('shutter-inner');
+
+        const lastThumbImg = document.getElementById('last-thumb-img');
+        const lastThumbVid = document.getElementById('last-thumb-vid');
+        const lastThumbPlaceholder = document.getElementById('last-thumb-placeholder');
+
+        const exportModal = document.getElementById('export-modal');
+        const modalImg = document.getElementById('modal-img');
+        const modalVid = document.getElementById('modal-vid');
+
+        function applyLightVision(srcCtx, dstCtx, w, h) {
+            if (!state.lvEnabled) {
+                dstCtx.drawImage(srcCtx.canvas, 0, 0, w, h);
+                return;
+            }
+
+            const srcImg = srcCtx.getImageData(0, 0, w, h);
+            const src = srcImg.data;
+            const outImg = new ImageData(w, h);
+            const dst = outImg.data;
+
+            const modeContrast = state.mode === 'STREET' ? 0.62 : state.mode === 'PORTRAIT' ? 0.44 : 0.54;
+            const modeSat = state.mode === 'STREET' ? 1.55 : state.mode === 'PORTRAIT' ? 1.32 : 1.46;
+            const modeSharp = state.mode === 'STREET' ? 1.15 : state.mode === 'PORTRAIT' ? 0.68 : 0.92;
+
+            const lut = new Uint8ClampedArray(256);
+            const blackCrush = 0.045;
+            const knee = 228 / 255;
+
+            for (let i = 0; i < 256; i++) {
+                let x = i / 255;
+                x = Math.max(0, (x - blackCrush) / (1 - blackCrush));
+                const sCurve = x * x * (3 - 2 * x);
+                x = x * (1 - modeContrast) + sCurve * modeContrast;
+
+                if (x > knee) {
+                    const over = (x - knee) / (1 - knee);
+                    x = knee + (over / (1 + over * 2.1)) * (1 - knee) * 0.85;
+                }
+                lut[i] = Math.max(0, Math.min(255, Math.round(x * 255)));
+            }
+
+            const bloomImg = new ImageData(w, h);
+            const bData = bloomImg.data;
+
+            for (let p = 0; p < src.length; p += 4) {
+                let r = lut[src[p]];
+                let g = lut[src[p + 1]];
+                let b = lut[src[p + 2]];
+
+                const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                const normLum = lum / 255;
+                const hiGuard = 1 - Math.pow(normLum, 2.4) * 0.75;
+
+                r = lum + (r - lum) * (1 + (modeSat - 1) * hiGuard);
+                g = lum + (g - lum) * (1 + (modeSat - 1) * hiGuard);
+                b = lum + (b - lum) * (1 + (modeSat - 1) * hiGuard);
+
+                if (normLum > 0.22 && normLum < 0.88) {
+                    r += 10 * hiGuard;
+                    g += 4 * hiGuard;
+                } else if (normLum <= 0.22) {
+                    b += 8 * (1 - normLum * 3.5);
+                }
+
+                r = r < 0 ? 0 : r > 255 ? 255 : r;
+                g = g < 0 ? 0 : g > 255 ? 255 : g;
+                b = b < 0 ? 0 : b > 255 ? 255 : b;
+
+                dst[p] = r;
+                dst[p + 1] = g;
+                dst[p + 2] = b;
+                dst[p + 3] = 255;
+
+                const maxC = Math.max(r, g, b);
+                const peak = Math.max(lum, maxC * 0.9);
+                if (state.glowEnabled && peak > 175) {
+                    const weight = Math.min(1, (peak - 175) / 80);
+                    bData[p] = Math.round(r * weight);
+                    bData[p + 1] = Math.round(g * weight);
+                    bData[p + 2] = Math.round(b * weight);
+                    bData[p + 3] = 255;
+                } else {
+                    bData[p] = 0;
+                    bData[p + 1] = 0;
+                    bData[p + 2] = 0;
+                    bData[p + 3] = 255;
+                }
+            }
+
+            if (state.glowEnabled) {
+                const bw = Math.max(48, Math.round(w * 0.25));
+                const bh = Math.max(48, Math.round(h * 0.25));
+                bloomCanvas.width = bw;
+                bloomCanvas.height = bh;
+                const bCtx = bloomCanvas.getContext('2d');
+
+                const tmp = document.createElement('canvas');
+                tmp.width = w;
+                tmp.height = h;
+                tmp.getContext('2d').putImageData(bloomImg, 0, 0);
+
+                bCtx.clearRect(0, 0, bw, bh);
+                bCtx.filter = 'blur(7px)';
+                bCtx.drawImage(tmp, 0, 0, bw, bh);
+                bCtx.filter = 'none';
+
+                const upTmp = document.createElement('canvas');
+                upTmp.width = w;
+                upTmp.height = h;
+                upTmp.getContext('2d').drawImage(bloomCanvas, 0, 0, w, h);
+                const glowPx = upTmp.getContext('2d').getImageData(0, 0, w, h).data;
+
+                for (let p = 0; p < dst.length; p += 4) {
+                    for (let c = 0; c < 3; c++) {
+                        const base = dst[p + c] / 255;
+                        const glow = (glowPx[p + c] / 255) * 0.42;
+                        const ceiling = base > 0.88 ? 0.35 : 1.0;
+                        const screenVal = 1 - (1 - base) * (1 - glow * ceiling);
+                        dst[p + c] = Math.max(0, Math.min(255, Math.round(screenVal * 255)));
+                    }
+                }
+            }
+
+            const finalImg = new ImageData(w, h);
+            const fDst = finalImg.data;
+            for (let y = 0; y < h; y++) {
+                const yU = y > 0 ? y - 1 : y;
+                const yD = y < h - 1 ? y + 1 : y;
+                for (let x = 0; x < w; x++) {
+                    const xL = x > 0 ? x - 1 : x;
+                    const xR = x < w - 1 ? x + 1 : x;
+                    const idx = (y * w + x) * 4;
+                    const iU = (yU * w + x) * 4;
+                    const iD = (yD * w + x) * 4;
+                    const iL = (y * w + xL) * 4;
+                    const iR = (y * w + xR) * 4;
+
+                    for (let c = 0; c < 3; c++) {
+                        const center = dst[idx + c];
+                        const avg = (dst[iU + c] + dst[iD + c] + dst[iL + c] + dst[iR + c]) * 0.25;
+                        const diff = center - avg;
+                        if (Math.abs(diff) < 2) {
+                            fDst[idx + c] = center;
+                        } else {
+                            const guard = center > 228 ? 0.25 : 1.0;
+                            const val = center + diff * modeSharp * guard;
+                            fDst[idx + c] = val < 0 ? 0 : val > 255 ? 255 : val;
+                        }
+                    }
+                    fDst[idx + 3] = 255;
+                }
+            }
+
+            dstCtx.putImageData(finalImg, 0, 0);
+        }
+
+        function drawSourceCropped(srcEl, srcW, srcH, outW, outH) {
+            workCanvas.width = outW;
+            workCanvas.height = outH;
+            const z = state.zoom || 1;
+            const cropW = srcW / z;
+            const cropH = srcH / z;
+            const sx = (srcW - cropW) / 2;
+            const sy = (srcH - cropH) / 2;
+
+            workCtx.save();
+            if (state.facingMode === 'user') {
+                workCtx.translate(outW, 0);
+                workCtx.scale(-1, 1);
+            }
+            workCtx.drawImage(srcEl, sx, sy, cropW, cropH, 0, 0, outW, outH);
+            workCtx.restore();
+        }
+
+        const simCanvas = document.createElement('canvas');
+        simCanvas.width = 640;
+        simCanvas.height = 800;
+        const simCtx = simCanvas.getContext('2d');
+        let simTick = 0;
+
+        function renderFallbackScene() {
+            simTick += 0.03;
+            const g = simCtx.createLinearGradient(0, 0, 640, 800);
+            g.addColorStop(0, '#1f2937');
+            g.addColorStop(0.5, '#374151');
+            g.addColorStop(1, '#111827');
+            simCtx.fillStyle = g;
+            simCtx.fillRect(0, 0, 640, 800);
+
+            for (let i = 0; i < 4; i++) {
+                const x = 320 + Math.cos(simTick + i * 1.5) * 150;
+                const y = 380 + Math.sin(simTick * 1.2 + i * 1.5) * 160;
+                const rad = simCtx.createRadialGradient(x, y, 10, x, y, 130);
+                rad.addColorStop(0, i % 2 === 0 ? 'rgba(251, 191, 36, 0.75)' : 'rgba(56, 189, 248, 0.7)');
+                rad.addColorStop(1, 'transparent');
+                simCtx.fillStyle = rad;
+                simCtx.beginPath();
+                simCtx.arc(x, y, 130, 0, Math.PI * 2);
+                simCtx.fill();
+            }
+        }
+
+        async function startCamera() {
+            if (state.stream) {
+                state.stream.getTracks().forEach(t => t.stop());
+                state.stream = null;
+            }
+            state.usingFallback = false;
+
+            try {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    throw new Error('No getUserMedia');
+                }
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: {
+                        facingMode: { ideal: state.facingMode },
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 }
+                    },
+                    audio: state.mode === 'VIDEO'
+                });
+                state.stream = stream;
+                rawVideo.srcObject = stream;
+                await rawVideo.play();
+                camStatusPill.textContent = `LIVE 100x • ${state.facingMode === 'environment' ? 'REAR' : 'FRONT'}`;
+                camStatusPill.classList.remove('hidden');
+            } catch (err) {
+                state.usingFallback = true;
+                camStatusPill.textContent = 'LIVE 100x • PREVIEW';
+                camStatusPill.classList.remove('hidden');
+            }
+        }
+
+        function loopLiveCamera() {
+            let srcEl = null;
+            let sw = 640;
+            let sh = 800;
+
+            if (!state.usingFallback && rawVideo.readyState >= 2 && rawVideo.videoWidth > 0) {
+                srcEl = rawVideo;
+                sw = rawVideo.videoWidth;
+                sh = rawVideo.videoHeight;
+            } else {
+                renderFallbackScene();
+                srcEl = simCanvas;
+                sw = simCanvas.width;
+                sh = simCanvas.height;
+            }
+
+            const maxLive = 720;
+            let cw = sw;
+            let ch = sh;
+            if (cw > maxLive || ch > maxLive) {
+                const ratio = Math.min(maxLive / cw, maxLive / ch);
+                cw = Math.round(cw * ratio);
+                ch = Math.round(ch * ratio);
+            }
+
+            if (liveCanvas.width !== cw || liveCanvas.height !== ch) {
+                liveCanvas.width = cw;
+                liveCanvas.height = ch;
+            }
+
+            drawSourceCropped(srcEl, sw, sh, cw, ch);
+            applyLightVision(workCtx, liveCtx, cw, ch);
+
+            state.animId = requestAnimationFrame(loopLiveCamera);
+        }
+
+        function setLastCapture(url, type, ext) {
+            if (state.lastCaptureUrl && state.lastCaptureUrl.startsWith('blob:')) {
+                URL.revokeObjectURL(state.lastCaptureUrl);
+            }
+            state.lastCaptureUrl = url;
+            state.lastCaptureType = type;
+            state.lastCaptureExt = ext;
+
+            lastThumbPlaceholder.classList.add('hidden');
+            if (type === 'image') {
+                lastThumbVid.classList.add('hidden');
+                lastThumbImg.src = url;
+                lastThumbImg.classList.remove('hidden');
+
+                modalVid.classList.add('hidden');
+                modalVid.pause();
+                modalImg.src = url;
+                modalImg.classList.remove('hidden');
+            } else {
+                lastThumbImg.classList.add('hidden');
+                lastThumbVid.src = url;
+                lastThumbVid.classList.remove('hidden');
+                lastThumbVid.play().catch(() => {});
+
+                modalImg.classList.add('hidden');
+                modalVid.src = url;
+                modalVid.classList.remove('hidden');
+                modalVid.play().catch(() => {});
+            }
+
+            exportModal.classList.remove('hidden');
+            lucide.createIcons();
+        }
+
+        function capturePhoto() {
+            const outW = liveCanvas.width;
+            const outH = liveCanvas.height;
+            const snapCanvas = document.createElement('canvas');
+            snapCanvas.width = outW;
+            snapCanvas.height = outH;
+            snapCanvas.getContext('2d').drawImage(liveCanvas, 0, 0, outW, outH);
+
+            const dataUrl = snapCanvas.toDataURL('image/png', 1.0);
+            setLastCapture(dataUrl, 'image', 'png');
+        }
+
+        function startVideoRecording() {
+            if (typeof MediaRecorder === 'undefined' || !liveCanvas.captureStream) {
+                capturePhoto();
+                return;
+            }
+
+            state.recordedChunks = [];
+            const stream = liveCanvas.captureStream(30);
+
+            if (state.stream) {
+                state.stream.getAudioTracks().forEach(track => stream.addTrack(track));
+            }
+
+            const mimes = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp9', 'video/webm', 'video/mp4'];
+            const chosenMime = mimes.find(m => MediaRecorder.isTypeSupported(m)) || '';
+            const ext = chosenMime.includes('mp4') ? 'mp4' : 'webm';
+            state.lastCaptureExt = ext;
+
+            const recorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+            state.mediaRecorder = recorder;
+            state.isRecording = true;
+
+            shutterInner.classList.remove('rounded-full', 'bg-white');
+            shutterInner.classList.add('rounded-md', 'bg-rose-500', 'scale-75', 'recording-pulse');
+            recBadge.classList.remove('hidden');
+            state.recStartTime = Date.now();
+            recTimer.textContent = '00:00';
+
+            state.recTimerInterval = setInterval(() => {
+                const sec = Math.floor((Date.now() - state.recStartTime) / 1000);
+                const m = String(Math.floor(sec / 60)).padStart(2, '0');
+                const s = String(sec % 60).padStart(2, '0');
+                recTimer.textContent = `${m}:${s}`;
+            }, 500);
+
+            recorder.ondataavailable = (e) => {
+                if (e.data && e.data.size > 0) state.recordedChunks.push(e.data);
+            };
+
+            recorder.onstop = () => {
+                clearInterval(state.recTimerInterval);
+                state.isRecording = false;
+                recBadge.classList.add('hidden');
+                shutterInner.classList.remove('rounded-md', 'bg-rose-500', 'scale-75', 'recording-pulse');
+                shutterInner.classList.add('rounded-full', 'bg-white');
+
+                if (state.recordedChunks.length > 0) {
+                    const blob = new Blob(state.recordedChunks, { type: chosenMime || 'video/webm' });
+                    const url = URL.createObjectURL(blob);
+                    setLastCapture(url, 'video', ext);
+                }
+            };
+
+            recorder.start();
+        }
+
+        function stopVideoRecording() {
+            if (state.mediaRecorder && state.isRecording) {
+                state.mediaRecorder.stop();
+            }
+        }
+
+        document.getElementById('btn-shutter').addEventListener('click', () => {
+            if (state.mode === 'VIDEO') {
+                if (state.isRecording) {
+                    stopVideoRecording();
+                } else {
+                    startVideoRecording();
+                }
+            } else {
+                capturePhoto();
+            }
+        });
+
+        document.getElementById('btn-switch-cam').addEventListener('click', async () => {
+            if (state.isRecording) return;
+            state.facingMode = state.facingMode === 'environment' ? 'user' : 'environment';
+            await startCamera();
+        });
+
+        document.querySelectorAll('.zoom-pill').forEach(btn => {
+            btn.addEventListener('click', () => {
+                state.zoom = parseInt(btn.dataset.zoom, 10) || 1;
+                document.querySelectorAll('.zoom-pill').forEach(b => {
+                    const z = parseInt(b.dataset.zoom, 10);
+                    b.className = z === state.zoom
+                        ? 'zoom-pill px-2.5 py-1 rounded-full text-xs font-mono font-bold bg-amber-400 text-black cursor-pointer'
+                        : 'zoom-pill px-2.5 py-1 rounded-full text-xs font-mono font-bold text-slate-200 hover:bg-white/10 cursor-pointer';
+                });
+            });
+        });
+
+        document.querySelectorAll('.mode-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                if (state.isRecording) stopVideoRecording();
+                state.mode = btn.dataset.mode;
+                document.querySelectorAll('.mode-btn').forEach(b => {
+                    b.className = b.dataset.mode === state.mode
+                        ? 'mode-btn text-amber-400 transition cursor-pointer shrink-0'
+                        : 'mode-btn text-slate-400 hover:text-white transition cursor-pointer shrink-0';
+                });
+            });
+        });
+
+        document.getElementById('btn-glow-toggle').addEventListener('click', () => {
+            state.glowEnabled = !state.glowEnabled;
+            const icon = document.getElementById('glow-icon');
+            icon.className = state.glowEnabled ? 'w-5 h-5 text-amber-300' : 'w-5 h-5 text-slate-500';
+        });
+
+        document.getElementById('btn-lv-toggle').addEventListener('click', (e) => {
+            state.lvEnabled = !state.lvEnabled;
+            const btn = e.currentTarget;
+            if (state.lvEnabled) {
+                btn.className = 'px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer';
+                btn.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span><span>LV 100x ON</span>';
+            } else {
+                btn.className = 'px-3 py-1 rounded-full bg-white/10 border border-white/20 text-slate-400 text-xs font-mono font-bold flex items-center gap-1.5 cursor-pointer';
+                btn.innerHTML = '<span>LV 100x OFF</span>';
+            }
+        });
+
+        document.getElementById('btn-grid-toggle').addEventListener('click', () => {
+            state.gridEnabled = !state.gridEnabled;
+            cameraGrid.classList.toggle('hidden', !state.gridEnabled);
+        });
+
+        document.getElementById('btn-info-toggle').addEventListener('click', () => {
+            camStatusPill.classList.toggle('hidden');
+        });
+
+        document.getElementById('btn-last-preview').addEventListener('click', () => {
+            if (!state.lastCaptureUrl) return;
+            setLastCapture(state.lastCaptureUrl, state.lastCaptureType, state.lastCaptureExt);
+        });
+
+        document.getElementById('btn-close-modal').addEventListener('click', () => {
+            exportModal.classList.add('hidden');
+            modalVid.pause();
+        });
+
+        document.getElementById('btn-modal-retake').addEventListener('click', () => {
+            exportModal.classList.add('hidden');
+            modalVid.pause();
+        });
+
+        document.getElementById('btn-modal-export').addEventListener('click', () => {
+            if (!state.lastCaptureUrl) return;
+            const a = document.createElement('a');
+            a.href = state.lastCaptureUrl;
+            a.download = `LightVision_100x_${Date.now()}.${state.lastCaptureExt}`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+        });
+
+        startCamera().then(() => {
+            loopLiveCamera();
+        });
+    </script>
+</body>
+</html>

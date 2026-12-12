@@ -1,0 +1,6 @@
+{
+  "name": "LightVision",
+  "description": "Real-time computational camera engine with LightVision 100x tone mapping, highlight bloom, and edge-preserving sharpening.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

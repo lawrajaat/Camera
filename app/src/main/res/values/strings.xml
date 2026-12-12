@@ -1,0 +1,34 @@
+<resources>
+    <string name="app_name">LightVision</string>
+    <string name="status_live_rear">LIVE 100x • REAR</string>
+    <string name="status_live_front">LIVE 100x • FRONT</string>
+    <string name="status_live_preview">LIVE 100x • PREVIEW</string>
+    <string name="lv_on">LV 100x ON</string>
+    <string name="lv_off">LV 100x OFF</string>
+    <string name="mode_photo">PHOTO</string>
+    <string name="mode_portrait">PORTRAIT</string>
+    <string name="mode_street">STREET</string>
+    <string name="mode_night">NIGHT</string>
+    <string name="mode_video">VIDEO</string>
+    <string name="export_title">LightVision 100x Capture</string>
+    <string name="gallery_title">Studio Captures</string>
+    <string name="btn_retake">Close</string>
+    <string name="btn_export">Save to Gallery</string>
+    <string name="btn_share">Share</string>
+    <string name="btn_delete">Delete</string>
+    <string name="btn_grant_camera">Enable Camera</string>
+    <string name="cd_shutter_photo">Capture photo</string>
+    <string name="cd_shutter_video_start">Start video recording</string>
+    <string name="cd_shutter_video_stop">Stop video recording</string>
+    <string name="cd_switch_camera">Switch front or rear camera</string>
+    <string name="cd_toggle_glow">Toggle highlight bloom glow</string>
+    <string name="cd_toggle_grid">Toggle composition grid</string>
+    <string name="cd_toggle_info">Toggle camera telemetry pill</string>
+    <string name="cd_toggle_flash">Cycle flash mode</string>
+    <string name="cd_toggle_timer">Cycle self timer</string>
+    <string name="cd_toggle_pro">Toggle pro camera controls</string>
+    <string name="cd_last_preview">Open studio gallery and last capture</string>
+    <string name="cd_close_modal">Close export preview</string>
+    <string name="cd_captured_preview">Captured preview</string>
+    <string name="cd_live_viewfinder">Live LightVision viewfinder</string>
+</resources>
